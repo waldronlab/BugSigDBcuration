@@ -242,7 +242,7 @@ def comment(paper, answer: dict, model: str, valid_groups: list[str]) -> str:
 
 def curated_comment(paper, studies: list, export_stamp: str, attachment: dict | None = None) -> str:
     """Comment for a paper that is already in BugSigDB: what is curated and
-    whether it is reviewed, instead of estimates."""
+    the study page's review state, instead of estimates."""
     study = studies[0]
     curators = ", ".join(clean(c, 40) for c in study.curators[:6]) or "not recorded"
     if len(study.curators) > 6:
@@ -256,7 +256,7 @@ def curated_comment(paper, studies: list, export_stamp: str, attachment: dict | 
         "This issue is probably for reviewing it, or a duplicate of an earlier one.",
         "",
         f"- {_n(study.experiments, 'experiment')} and {_n(study.signatures, 'signature')}; "
-        f"review state: {study.review}",
+        f"study page review state: {study.review}",
         f"- Curated by: {curators}",
     ]
     if len(studies) > 1:
@@ -272,6 +272,8 @@ def curated_comment(paper, studies: list, export_stamp: str, attachment: dict | 
         "",
         f"From the BugSigDB export of {clean(export_stamp.replace('_', ' '), 30) or 'today'}, by a script "
         "([#2220](https://github.com/waldronlab/BugSigDBcuration/issues/2220)). "
+        "The export gives the review state of the study page only, not of its experiments and "
+        "signatures ([BugSigDBExports#80](https://github.com/waldronlab/BugSigDBExports/issues/80)). "
         "Rerun the triage workflow on this issue to update it.",
         "</details>",
     ]

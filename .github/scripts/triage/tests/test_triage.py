@@ -565,7 +565,8 @@ def test_curated_comment():
     body = curated_comment(p, e.find(pmid="27007700"), "2026-12-04_16:04_UTC", {"id": "1", "url": PDF_URL})
     assert body.startswith(MARKER + "\n<!-- source: bugsigdb -->")
     assert "[27007700](https://bugsigdb.org/27007700)" in body
-    assert "3 experiments and 3 signatures; review state: not yet reviewed" in body
+    assert "3 experiments and 3 signatures; study page review state: not yet reviewed" in body
+    assert "study page only" in body
     assert "@someone" not in body and "@\u200bsomeone" in body
     assert f"[PDF attached to this issue]({PDF_URL})" in body
     assert "export of 2026-12-04 16:04 UTC," in body
@@ -804,3 +805,11 @@ def test_form_pmid_only_when_europe_pmc_has_none(monkeypatch):
     monkeypatch.setattr(triage, "ask_model", lambda *a, **k: (_answer(), {}))
     paper, answer, usage, body = triage.triage_doi("10.9999/wrong", "m", export=e, form_pmid="27007700")
     assert "Already in BugSigDB" not in body and paper.pmid == "11111111"
+
+
+def test_study_review_values():
+    from bugsigdb import Study
+    assert Study("s", states={"Reviewed"}).review == "reviewed"
+    assert Study("s", states={"NA"}).review == "not yet reviewed"
+    assert Study("s", states={"Reviewed", "Incorrect"}).review == "marked incorrect"
+    assert Study("s", states={"Reviewed", "NA"}).review == "reviewed"  # one page's state; mixed would be an export glitch
