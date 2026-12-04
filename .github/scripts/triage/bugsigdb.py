@@ -16,13 +16,27 @@ import httpx
 
 EXPORT_URL = "https://raw.githubusercontent.com/waldronlab/BugSigDBExports/devel/full_dump.csv"
 REQUIRED = {"Study", "DOI", "PMID", "Experiment", "Signature page name", "Review state", "Curator"}
-DOI_IN_TEXT = re.compile(r"10\.\d{4,9}/[^\s\"]+")
+# Same as normalize_doi() in waldronlab/BugSigDBExports inst/scripts/release_qc.R
+DOI_PREFIX = re.compile(r"^[\s:]*(doi:\s*|(https?://)?(dx\.)?doi\.org[/_])?", re.I)
 
 
-def norm_doi(raw: str) -> str:
-    """The bare, lower-case DOI in "https://doi.org/10.x/y", "doi: 10.x/y." etc."""
-    m = DOI_IN_TEXT.search(raw or "")
-    return m.group(0).rstrip(".").lower() if m else ""
+def normalize_doi(raw: str | None) -> str:
+    """Strip "doi:" and doi.org URL prefixes, a trailing period and
+    whitespace, and decode URL-encoded slashes, as BugSigDBExports does:
+    "doi: 10.1186/s40168-024-01758-4." becomes "10.1186/s40168-024-01758-4".
+    "" for nothing left."""
+    x = (raw or "").strip()
+    x = DOI_PREFIX.sub("", x, count=1)
+    x = re.sub("%2F", "/", x, flags=re.I)
+    x = re.sub(r"\s+", "", x)
+    x = re.sub(r"\.$", "", x)
+    return x
+
+
+def doi_key(raw: str | None) -> str:
+    """Key for matching DOIs: normalized and lower case (DOIs ignore case)."""
+    x = normalize_doi(raw).lower()
+    return "" if x == "na" else x
 
 
 @dataclass
@@ -58,7 +72,7 @@ class Export:
 
     def find(self, doi: str = "", pmid: str = "") -> list[Study]:
         """Studies curated from this paper, by DOI, else by PMID."""
-        names = self.by_doi.get(norm_doi(doi)) or self.by_pmid.get((pmid or "").strip()) or []
+        names = self.by_doi.get(doi_key(doi)) or self.by_pmid.get((pmid or "").strip()) or []
         return [self.studies[n] for n in names]
 
 
@@ -84,7 +98,7 @@ def parse_export(text: str) -> Export:
         s = studies.get(name)
         if s is None:
             s = studies[name] = Study(name=name)
-            doi = norm_doi(r["DOI"])
+            doi = doi_key(r["DOI"])
             if doi:
                 by_doi.setdefault(doi, []).append(name)
             pmid = (r["PMID"] or "").strip()

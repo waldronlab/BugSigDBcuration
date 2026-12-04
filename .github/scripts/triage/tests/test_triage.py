@@ -614,3 +614,16 @@ def test_main_triages_without_export(monkeypatch, capsys):
     assert got["export"] is None
     assert "::warning::BugSigDB export not available" in capsys.readouterr().out
     assert fake.writes and fake.writes[0][0] == "POST"
+
+
+def test_normalize_doi_matches_bugsigdbexports():
+    # cases from BugSigDBExports inst/tests/test-release_qc.R
+    from bugsigdb import doi_key, normalize_doi
+    got = [normalize_doi(x) for x in [
+        "doi: 10.1186/s40168-024-01758-4.", "https://doi.org/10.1186/abc",
+        "http://dx.doi.org/10.1186/abc", "10.3389%2Ffmicb.2022.875101",
+        "10.1038/ s41531-026-01332-9", "  ", None]]
+    assert got == ["10.1186/s40168-024-01758-4", "10.1186/abc", "10.1186/abc",
+                   "10.3389/fmicb.2022.875101", "10.1038/s41531-026-01332-9", "", ""]
+    assert doi_key("https://doi.org/10.1089/CHI.2015.0194") == "10.1089/chi.2015.0194"
+    assert doi_key("NA") == ""
