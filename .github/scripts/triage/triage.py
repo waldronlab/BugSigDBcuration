@@ -22,6 +22,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 import httpx
@@ -31,12 +32,14 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from bugsigdb import load_export  # noqa: E402
-from render import MARKER, comment, curated_comment, parse_doi, triage_source  # noqa: E402
+from render import (  # noqa: E402
+    MARKER, add_duplicates, comment, curated_comment, parse_doi, parse_form_pmid, triage_source)
 from retrieve import Paper, client, download_pdf, fetch_paper  # noqa: E402
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_REPO = "waldronlab/BugSigDBcuration"
 LABEL = "paper to curate"
+DUPLICATE_LABEL = "possible duplicate"
 MAX_TEXT_CHARS = 200_000
 GITHUB_API = "https://api.github.com"
 # The account whose triage comment a rerun edits. Post through the workflow
@@ -245,7 +248,7 @@ def use_attachment(paper: Paper, attachment: dict | None, http=None) -> bool:
 
 
 def triage_doi(doi: str, model: str, anthropic_client=None, http=None, attachment=None,
-               require_attachment: bool = False, export=None):
+               require_attachment: bool = False, export=None, form_pmid: str = ""):
     """Returns (paper, answer, usage, comment); answer etc. are None when
     there is nothing to send to the model, or, with require_attachment, when
     the attached PDF is not what the triage would be made from.
@@ -254,6 +257,9 @@ def triage_doi(doi: str, model: str, anthropic_client=None, http=None, attachmen
     no model call; with require_attachment, nothing."""
     studies = export.find(doi=doi) if export else []
     paper = fetch_paper(doi, http=http, allow_pdf=not studies)
+    # The form's PMID only when Europe PMC gives none: a typo there must not
+    # point at another study.
+    paper.pmid = paper.pmid or form_pmid
     if export and not studies and paper.pmid:
         studies = export.find(pmid=paper.pmid)
     if studies:
@@ -351,6 +357,57 @@ def attached_pdfs(comments: list[dict]) -> list[dict]:
     return out
 
 
+def _mentions(text: str, doi: str, pmid: str) -> bool:
+    """Does text give this DOI (not as the start of a longer one) or this
+    PMID (as a PMID or PubMed link, not any 8-digit number)?"""
+    if doi and re.search(rf"(?<![\w.]){re.escape(doi)}(?![\w/-]|\.\w)", text, re.I):
+        return True
+    return bool(pmid and re.search(
+        rf"(?:PMID|Pubmed ID|pubmed\.ncbi\.nlm\.nih\.gov/|/MED/)\W{{0,20}}{pmid}(?!\d)", text, re.I))
+
+
+def _search(api: httpx.Client, q: str) -> list[dict]:
+    """GitHub issue search, waiting once if rate limited (30 a minute)."""
+    for attempt in (1, 2):
+        r = api.get("/search/issues", params={"q": q, "per_page": 50})
+        if r.status_code in (403, 429) and attempt == 1:
+            reset = r.headers.get("retry-after") or (
+                int(r.headers.get("x-ratelimit-reset", "0")) - int(dt.datetime.now().timestamp()))
+            time.sleep(min(max(int(reset or 0), 1), 90))
+            continue
+        r.raise_for_status()
+        return r.json().get("items", [])
+    return []
+
+
+def same_paper_issues(api: httpx.Client, repo: str, number: int, doi: str, pmid: str) -> list[dict]:
+    """Other `paper to curate` issues about this paper: their body or a
+    comment gives this DOI or PMID (curation.yml's comment gives both).
+    [{"number", "state"}], oldest first. Issues opened in the last minute or
+    so may not be found yet. Only this issue is labelled, not the others."""
+    pmid = pmid if re.fullmatch(r"\d{8}", pmid or "") else ""  # PMIDs are 8 digits; others would match anything
+    terms = [f'"{t}"' for t in (doi, pmid) if t]
+    if not terms:
+        return []
+    q = f'repo:{repo} is:issue label:"{LABEL}" ' + (f"({' OR '.join(terms)})" if len(terms) > 1 else terms[0])
+    found = []
+    for it in _search(api, q):
+        if it["number"] == number:
+            continue
+        # Search matches tokens, so check the hit really gives the DOI or PMID
+        ok = _mentions(it.get("body") or "", doi, pmid)
+        if not ok:
+            ok = any(_mentions(c.get("body") or "", doi, pmid) for c in list_comments(api, repo, it["number"]))
+        if ok:
+            found.append({"number": it["number"], "state": it["state"]})
+    return sorted(found, key=lambda o: o["number"])
+
+
+def add_label(api: httpx.Client, repo: str, number: int, label: str) -> None:
+    r = api.post(f"/repos/{repo}/issues/{number}/labels", json={"labels": [label]})
+    r.raise_for_status()
+
+
 def upsert_comment(api: httpx.Client, repo: str, number: int, body: str,
                    comments: list[dict] | None = None) -> str:
     if comments is None:
@@ -382,6 +439,7 @@ def main(argv=None) -> int:
 
     api = gh()
     doi = args.doi
+    form_pmid = ""
     if args.issue:
         r = api.get(f"/repos/{args.repo}/issues/{args.issue}")
         r.raise_for_status()
@@ -394,6 +452,7 @@ def main(argv=None) -> int:
             print("Issue opened by a bot; nothing to do.")
             return 0
         doi = parse_doi(issue.get("body") or "")
+        form_pmid = parse_form_pmid(issue.get("body") or "")
         if not doi:
             print(f"No valid DOI in the form's DOI section of issue {args.issue}; nothing to do.")
             return 0
@@ -452,7 +511,8 @@ def main(argv=None) -> int:
         print(f"::warning::BugSigDB export not available ({type(e).__name__}: {e}); triaging without it.")
         export = None
     paper, answer, usage, body = triage_doi(
-        doi, args.model, attachment=attachment, require_attachment=bool(args.comment), export=export)
+        doi, args.model, attachment=attachment, require_attachment=bool(args.comment), export=export,
+        form_pmid=form_pmid)
     if args.comment and body is None:
         print("The attached PDF was not used (already curated, full text found, or the PDF "
               "could not be read):",
@@ -461,9 +521,22 @@ def main(argv=None) -> int:
     if body is None:
         print(f"No title or abstract found for {doi}; not triaging.")
         return 0
-    print(json.dumps({"source": paper.source, "notes": paper.notes, "usage": usage}), file=sys.stderr)
+    others = []
+    if args.issue:
+        try:
+            others = same_paper_issues(api, args.repo, args.issue, doi, paper.pmid)
+        except httpx.HTTPError as e:
+            print(f"::warning::Search for other issues about this paper failed: {e}")
+        body = add_duplicates(body, others)
+    print(json.dumps({"source": paper.source, "notes": paper.notes, "usage": usage,
+                      "same_paper": [o["number"] for o in others]}), file=sys.stderr)
     if args.post:
         print(upsert_comment(api, args.repo, args.issue, body, comments))
+        if others:
+            try:
+                add_label(api, args.repo, args.issue, DUPLICATE_LABEL)
+            except httpx.HTTPError as e:
+                print(f"::warning::Could not add the '{DUPLICATE_LABEL}' label: {e}")
     else:
         print(body)
     return 0
