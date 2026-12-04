@@ -9,7 +9,7 @@ MARKER = "<!-- bugsigdb-triage v1 -->"
 DOI_HEADING = "### The Digital Object Identifier (DOI)"
 DOI_RE = re.compile(r'^10\.\d{4,9}/[^\s"]+$')
 
-SOURCE_RE = re.compile(r"^<!-- source: (jats|pdf|abstract|bugsigdb|attachment (\d+)) -->$", re.M)
+SOURCE_RE = re.compile(r"^<!-- source: (jats|pdf|abstract|bugsigdb|none|attachment (\d+)) -->$", re.M)
 
 
 def triage_source(body: str) -> tuple[str, str]:
@@ -123,6 +123,13 @@ def safe_url(url: str) -> str | None:
 
 # --- Comment ----------------------------------------------------------------
 
+THANKS = "👋 Thanks for submitting!"
+RERUN = "Anyone with write access can comment `/triage` to run it again."
+NOT_IN_CROSSREF = (
+    "⚠️ Crossref has no record of this DOI. Please check that it is correct; if it is, "
+    "it may be registered elsewhere, so please add the paper's details by hand."
+)
+
 LOCATION_LABEL = {
     "main_table": "table in main text",
     "main_figure": "figure in main text",
@@ -152,6 +159,45 @@ def links(paper) -> list[str]:
     if up:
         out.append(f"[Open-access copy (Unpaywall)]({up})")
     return out
+
+
+def paper_header(paper) -> list[str]:
+    """The paper's details, as the old curation.yml comment gave them: title,
+    first author, journal, year, DOI and PMID. Also what the search for
+    other issues about the same paper reads (the DOI and "PMID: ")."""
+    title = clean(paper.title, 300)
+    author = clean(paper.first_author, 60)
+    if author and paper.n_authors > 1:
+        author += " et al."
+    journal = clean(paper.journal, 100)
+    byline = [x for x in (author, f"*{journal}*" if journal else "",
+                          clean(paper.year, 4) if re.fullmatch(r"\d{4}", paper.year or "") else "") if x]
+    ids = [f"DOI: `{paper.doi.replace('`', '')}`"]
+    if re.fullmatch(r"\d+", paper.pmid or ""):
+        ids.append(f"PMID: {paper.pmid}")
+    lines = [THANKS, "", "### Paper"]
+    lines.append(f"**{title}**" if title else "Title not found")
+    if byline:
+        # escaped so a line of - or = cannot make the title a heading
+        lines.append(re.sub(r"^([-=+])", r"\\\1", " · ".join(byline)))
+    lines.append(" · ".join(ids))
+    lines.append(f"**Links:** {' · '.join(links(paper))}")
+    if paper.in_crossref is False:
+        lines += ["", NOT_IN_CROSSREF]
+    return lines + [""]
+
+
+def details_comment(paper, reason: str) -> str:
+    """Comment with the paper's details only, when no triage was made."""
+    lines = [
+        MARKER,
+        "<!-- source: none -->",
+        *paper_header(paper),
+        "### Triage",
+        "",
+        f"Not done: {reason}. {RERUN}",
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def _direction_summary(experiments: list[dict]) -> str:
@@ -187,6 +233,7 @@ def comment(paper, answer: dict, model: str, valid_groups: list[str]) -> str:
     lines = [
         MARKER,
         f"<!-- source: {source}{' ' + paper.attachment_id if paper.attachment_id else ''} -->",
+        *paper_header(paper),
         "### Triage (automated, please check)",
         "",
         f"**Host:** {host}",
@@ -227,14 +274,12 @@ def comment(paper, answer: dict, model: str, valid_groups: list[str]) -> str:
         ]
     lines += [
         "",
-        f"**Links:** {' · '.join(links(paper))}",
-        "",
         "<details><summary>How this was made</summary>",
         "",
         f"Written by a script using {clean(model, 40)} "
         "([#2220](https://github.com/waldronlab/BugSigDBcuration/issues/2220)). "
         "Counts are estimates to help choose papers; check them against the paper. "
-        f"Difficulty index = {DIFFICULTY_EXPLAINED}; 1-4 easy, 5-6 medium, 7-10 hard.",
+        f"Difficulty index = {DIFFICULTY_EXPLAINED}; 1-4 easy, 5-6 medium, 7-10 hard. {RERUN}",
         "</details>",
     ]
     return "\n".join(lines) + "\n"
@@ -250,6 +295,7 @@ def curated_comment(paper, studies: list, export_stamp: str, attachment: dict | 
     lines = [
         MARKER,
         "<!-- source: bugsigdb -->",
+        *paper_header(paper),
         "### Triage (automated, please check)",
         "",
         f"**Already in BugSigDB:** [{clean(study.name, 60)}]({study.url}). "
@@ -266,15 +312,13 @@ def curated_comment(paper, studies: list, export_stamp: str, attachment: dict | 
         lines.append(f"- [PDF attached to this issue]({attachment['url']})")
     lines += [
         "",
-        f"**Links:** {' · '.join(links(paper))}",
-        "",
         "<details><summary>How this was made</summary>",
         "",
         f"From the BugSigDB export of {clean(export_stamp.replace('_', ' '), 30) or 'today'}, by a script "
         "([#2220](https://github.com/waldronlab/BugSigDBcuration/issues/2220)). "
         "The export gives the review state of the study page only, not of its experiments and "
         "signatures ([BugSigDBExports#80](https://github.com/waldronlab/BugSigDBExports/issues/80)). "
-        "Rerun the triage workflow on this issue to update it.",
+        f"{RERUN}",
         "</details>",
     ]
     return "\n".join(lines) + "\n"
