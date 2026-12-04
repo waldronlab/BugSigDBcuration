@@ -5,6 +5,9 @@ Usage:
   triage.py --issue 123                   print the comment for an issue
   triage.py --issue 123 --post            post or update the comment
   triage.py --doi 10.xxxx/yyyy --no-llm   only show what retrieval found
+  triage.py --issue 123 --comment 456 --post
+        redo the triage from a PDF attached in comment 456, if it is new;
+        otherwise end without commenting
 
 Environment: ANTHROPIC_API_KEY, TRIAGE_MODEL, GITHUB_TOKEN (for --issue),
 GITHUB_REPOSITORY, MAX_RUNS_PER_DAY (cap, checked only with --post in Actions).
@@ -17,6 +20,7 @@ import base64
 import datetime as dt
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -26,8 +30,8 @@ import yaml
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from render import MARKER, comment, parse_doi  # noqa: E402
-from retrieve import Paper, fetch_paper  # noqa: E402
+from render import MARKER, comment, parse_doi, triage_source  # noqa: E402
+from retrieve import Paper, client, download_pdf, fetch_paper  # noqa: E402
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_REPO = "waldronlab/BugSigDBcuration"
@@ -37,6 +41,16 @@ GITHUB_API = "https://api.github.com"
 # The account whose triage comment a rerun edits. Post through the workflow
 # (including any backfill, via workflow_dispatch) so this stays true.
 COMMENT_LOGIN = "github-actions[bot]"
+# Only PDFs attached by people with these roles are read: anyone can comment
+# on this public repository.
+TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
+ATTACHMENT_RE = re.compile(
+    r"https://github\.com/(?:user-attachments/files|waldronlab/BugSigDBcuration/files)/(\d+)/"
+    r"([^\s/?#()\[\]<>\"']+\.pdf)(?=[\s)\]>\"']|$)",
+    re.I,
+)
+# Attached supplementary files are not the article
+SUPPLEMENT_RE = re.compile(r"supp|suppl|^si[_-]|[_-]si[_.-]|appendix|esm", re.I)
 
 
 def disease_groups() -> list[dict]:
@@ -205,19 +219,50 @@ def ask_with_fallback(paper: Paper, model: str, anthropic_client=None) -> tuple[
         if paper.source != "pdf":
             raise
         paper.notes.append(f"PDF rejected by the API: {str(e)[:200]}")
-        paper.source, paper.pdf = "abstract", b""
+        paper.source, paper.pdf, paper.attachment_id = "abstract", b"", ""
         if not paper.title and not paper.abstract:
             raise
         return ask_model(paper, model, anthropic_client)
 
 
-def triage_doi(doi: str, model: str, anthropic_client=None, http=None):
+def use_attachment(paper: Paper, attachment: dict | None, http=None) -> bool:
+    """Read an attached PDF when the paper's own full text could not be."""
+    if not attachment or paper.source != "abstract":
+        return False
+    own = http is None
+    http = http or client()
+    try:
+        pdf = download_pdf(http, attachment["url"])
+    finally:
+        if own:
+            http.close()
+    if not pdf:
+        paper.notes.append(f"attached PDF {attachment['id']} could not be downloaded")
+        return False
+    paper.pdf, paper.source, paper.attachment_id = pdf, "pdf", attachment["id"]
+    return True
+
+
+def triage_doi(doi: str, model: str, anthropic_client=None, http=None, attachment=None,
+               require_attachment: bool = False):
     """Returns (paper, answer, usage, comment); answer etc. are None when
-    there is nothing to send to the model."""
+    there is nothing to send to the model, or, with require_attachment, when
+    the attached PDF is not what the triage would be made from."""
     paper = fetch_paper(doi, http=http)
+    used = use_attachment(paper, attachment, http)
+    if require_attachment and not used:
+        return paper, None, None, None
     if paper.source == "abstract" and not paper.title and not paper.abstract:
         return paper, None, None, None
-    answer, usage = ask_with_fallback(paper, model, anthropic_client)
+    if require_attachment:
+        import anthropic
+        try:
+            answer, usage = ask_model(paper, model, anthropic_client)
+        except anthropic.BadRequestError as e:
+            paper.notes.append(f"attached PDF rejected by the API: {str(e)[:200]}")
+            return paper, None, None, None
+    else:
+        answer, usage = ask_with_fallback(paper, model, anthropic_client)
     names = [g["name"] for g in disease_groups()]
     return paper, answer, usage, comment(paper, answer, model, names)
 
@@ -258,19 +303,47 @@ def runs_last_day(api: httpx.Client, repo: str, stop_at: int | None = None) -> i
         page += 1
 
 
-def upsert_comment(api: httpx.Client, repo: str, number: int, body: str) -> str:
-    page = 1
-    existing = None
+def list_comments(api: httpx.Client, repo: str, number: int) -> list[dict]:
+    out, page = [], 1
     while True:
         r = api.get(f"/repos/{repo}/issues/{number}/comments", params={"per_page": 100, "page": page})
         r.raise_for_status()
         batch = r.json()
-        for c in batch:
-            if c.get("user", {}).get("login") == COMMENT_LOGIN and (c.get("body") or "").startswith(MARKER):
-                existing = c
+        out += batch
         if len(batch) < 100:
-            break
+            return out
         page += 1
+
+
+def find_triage(comments: list[dict]) -> dict | None:
+    found = None
+    for c in comments:
+        if c.get("user", {}).get("login") == COMMENT_LOGIN and (c.get("body") or "").startswith(MARKER):
+            found = c
+    return found
+
+
+def attached_pdfs(comments: list[dict]) -> list[dict]:
+    """PDFs attached by trusted people, oldest first:
+    [{"id", "url", "comment_id"}]. Within a comment, the first PDF that
+    is not named like a supplement."""
+    out = []
+    for c in comments:
+        if c.get("author_association") not in TRUSTED or c.get("user", {}).get("type") == "Bot":
+            continue
+        for m in ATTACHMENT_RE.finditer(c.get("body") or ""):
+            if ".." in m.group(0) or SUPPLEMENT_RE.search(m.group(2)):
+                continue
+            out.append({"id": m.group(1), "url": m.group(0), "comment_id": c["id"]})
+            break
+    return out
+
+
+def upsert_comment(api: httpx.Client, repo: str, number: int, body: str,
+                   comments: list[dict] | None = None) -> str:
+    if comments is None:
+        comments = list_comments(api, repo, number)
+    existing = find_triage(comments)
     if existing:
         r = api.patch(f"/repos/{repo}/issues/comments/{existing['id']}", json={"body": body})
     else:
@@ -292,6 +365,7 @@ def main(argv=None) -> int:
     ap.add_argument("--post", action="store_true", help="post the comment (needs --issue)")
     ap.add_argument("--no-llm", action="store_true", help="show retrieval results only")
     ap.add_argument("--force", action="store_true", help="skip the label check")
+    ap.add_argument("--comment", type=int, help="id of a new comment that may attach a PDF")
     args = ap.parse_args(argv)
 
     api = gh()
@@ -313,6 +387,32 @@ def main(argv=None) -> int:
             return 0
     elif args.post:
         ap.error("--post needs --issue")
+    if args.comment and not args.issue:
+        ap.error("--comment needs --issue")
+
+    attachment, comments = None, None
+    if args.issue:
+        comments = list_comments(api, args.repo, args.issue)
+        pdfs = attached_pdfs(comments)
+        if args.comment:
+            # Triggered by a new comment: go on only for a new attached PDF
+            # that the triage has not already got the full text for.
+            new = [a for a in pdfs if a["comment_id"] == args.comment]
+            if not new:
+                print(f"Comment {args.comment} attaches no PDF from a member; nothing to do.")
+                return 0
+            attachment = new[-1]
+            existing = find_triage(comments)
+            if existing:
+                source, used = triage_source(existing.get("body") or "")
+                if used == attachment["id"]:
+                    print(f"Attachment {used} was already used; nothing to do.")
+                    return 0
+                if source not in ("abstract", "attachment"):
+                    print("The triage already has the paper's full text; nothing to do.")
+                    return 0
+        elif pdfs:
+            attachment = pdfs[-1]
 
     if args.post and os.environ.get("GITHUB_ACTIONS") == "true":
         cap = int(os.environ.get("MAX_RUNS_PER_DAY") or 0)
@@ -324,19 +424,25 @@ def main(argv=None) -> int:
 
     if args.no_llm:
         p = fetch_paper(doi)
+        use_attachment(p, attachment)
         info = {k: v for k, v in vars(p).items() if k not in ("text", "pdf")}
         info["text_chars"] = len(p.text)
         info["pdf_bytes"] = len(p.pdf)
         print(json.dumps(info, indent=2))
         return 0
 
-    paper, answer, usage, body = triage_doi(doi, args.model)
+    paper, answer, usage, body = triage_doi(
+        doi, args.model, attachment=attachment, require_attachment=bool(args.comment))
+    if args.comment and body is None:
+        print("The attached PDF was not used (full text found, or the PDF could not be read):",
+              "; ".join(paper.notes) or "no notes", "- leaving the triage as it is.")
+        return 0
     if body is None:
         print(f"No title or abstract found for {doi}; not triaging.")
         return 0
     print(json.dumps({"source": paper.source, "notes": paper.notes, "usage": usage}), file=sys.stderr)
     if args.post:
-        print(upsert_comment(api, args.repo, args.issue, body))
+        print(upsert_comment(api, args.repo, args.issue, body, comments))
     else:
         print(body)
     return 0

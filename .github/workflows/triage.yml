@@ -1,11 +1,14 @@
 name: Automated triage of papers to curate
 
 # Reads the paper of a new `paper to curate` issue and posts a triage comment.
+# A member's comment attaching a PDF redoes it when the full text was missing.
 # See issue #2220 and .github/scripts/triage/.
 
 on:
   issues:
     types: [opened]
+  issue_comment:
+    types: [created]
   workflow_dispatch:
     inputs:
       issue_number:
@@ -16,17 +19,30 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: triage-${{ github.event.issue.number || inputs.issue_number }}
-  cancel-in-progress: false
-
 jobs:
   triage:
+    # Runs on: a manual rerun; a new issue labelled `paper to curate` (by the
+    # form); a new comment on such an issue, by an owner, member or
+    # collaborator, linking a file that looks like a PDF. The script decides
+    # whether that PDF is new and needed, and otherwise ends silently.
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (contains(github.event.issue.labels.*.name, 'paper to curate') &&
-       github.event.issue.user.type != 'Bot')
+      (github.event_name == 'issues' &&
+       contains(github.event.issue.labels.*.name, 'paper to curate') &&
+       github.event.issue.user.type != 'Bot') ||
+      (github.event_name == 'issue_comment' &&
+       !github.event.issue.pull_request &&
+       contains(github.event.issue.labels.*.name, 'paper to curate') &&
+       github.event.comment.user.type != 'Bot' &&
+       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
+       contains(github.event.comment.body, '/files/') &&
+       contains(github.event.comment.body, '.pdf'))
     runs-on: ubuntu-latest
+    # At job level, so comments skipped by the `if` above never queue here
+    # and cancel a pending triage of the same issue.
+    concurrency:
+      group: triage-${{ github.event.issue.number || inputs.issue_number }}
+      cancel-in-progress: false
     timeout-minutes: 15
     permissions:
       contents: read
@@ -52,7 +68,10 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
           ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
+          COMMENT_ID: ${{ github.event.comment.id }}
           TRIAGE_MODEL: ${{ vars.TRIAGE_MODEL }}
           UNPAYWALL_EMAIL: ${{ secrets.UNPAYWALL_EMAIL }}  # a secret, so it is masked in public logs
           MAX_RUNS_PER_DAY: ${{ vars.TRIAGE_MAX_RUNS_PER_DAY || '50' }}
-        run: python -I .github/scripts/triage/triage.py --issue "$ISSUE_NUMBER" --post
+        run: >-
+          python -I .github/scripts/triage/triage.py --issue "$ISSUE_NUMBER" --post
+          ${COMMENT_ID:+--comment "$COMMENT_ID"}

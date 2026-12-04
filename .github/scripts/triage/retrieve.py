@@ -46,6 +46,8 @@ class Paper:
     # Counts read from JATS XML; None means "ask the model"
     counts: dict = field(default_factory=dict)
     notes: list = field(default_factory=list)
+    # GitHub file id of a PDF attached to the issue, when that was the full text
+    attachment_id: str = ""
 
 
 def client() -> httpx.Client:
