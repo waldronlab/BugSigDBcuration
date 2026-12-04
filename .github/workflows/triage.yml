@@ -1,0 +1,58 @@
+name: Automated triage of papers to curate
+
+# Reads the paper of a new `paper to curate` issue and posts a triage comment.
+# See issue #2220 and .github/scripts/triage/.
+
+on:
+  issues:
+    types: [opened]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Issue to (re)triage
+        required: true
+        type: number
+
+permissions:
+  contents: read
+
+concurrency:
+  group: triage-${{ github.event.issue.number || inputs.issue_number }}
+  cancel-in-progress: false
+
+jobs:
+  triage:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (contains(github.event.issue.labels.*.name, 'paper to curate') &&
+       github.event.issue.user.type != 'Bot')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/triage
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/scripts/triage/requirements.txt
+
+      - name: Install dependencies
+        run: pip install --require-hashes -r .github/scripts/triage/requirements.txt
+
+      - name: Triage
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
+          TRIAGE_MODEL: ${{ vars.TRIAGE_MODEL }}
+          UNPAYWALL_EMAIL: ${{ vars.UNPAYWALL_EMAIL }}
+          MAX_RUNS_PER_DAY: ${{ vars.TRIAGE_MAX_RUNS_PER_DAY || '50' }}
+        run: python -I .github/scripts/triage/triage.py --issue "$ISSUE_NUMBER" --post

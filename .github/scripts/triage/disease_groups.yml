@@ -1,0 +1,41 @@
+# Disease groups for the automated triage comment (issue #2220).
+# Edit this list to change the groups; the script builds its choices from it.
+# A paper can be in more than one group.
+- name: CRC
+  description: Colorectal cancer and colorectal adenoma
+- name: Women Health
+  description: >-
+    PCOS, HPV infection, pregnancy, endometriosis, bacterial vaginosis,
+    preterm birth, other gynaecological and obstetric conditions
+- name: MASLD
+  description: Non-alcoholic or metabolic dysfunction-associated fatty liver disease, steatohepatitis
+- name: Cancer (other than CRC)
+  description: >-
+    Breast, gastric, cervical, lung, endometrial and other cancers; response
+    to chemotherapy or immunotherapy
+- name: Metabolic
+  description: Obesity, type 2 diabetes, BMI, lipids, metabolic syndrome
+- name: Neurological and psychiatric
+  description: Parkinson's, Alzheimer's, schizophrenia, autism, depression
+- name: Infectious disease
+  description: COVID-19, HIV, tuberculosis and other infections
+- name: Gastrointestinal
+  description: IBS, Crohn's disease, ulcerative colitis, constipation
+- name: Autoimmune, allergic and skin
+  description: Rheumatoid arthritis, food allergy, atopic eczema, psoriasis, Graves disease
+- name: Oral and dental
+  description: Periodontitis, gingivitis, caries
+- name: Respiratory
+  description: Asthma, COPD
+- name: Cardiovascular
+  description: Hypertension, coronary artery disease, stroke
+- name: Kidney and urinary
+  description: Chronic kidney disease, urinary tract infection, kidney stones
+- name: Diet and nutrition
+  description: Diet, response to diet, high fat diet, breastfeeding
+- name: Medication and treatment
+  description: Antibiotics, antimicrobial agents, treatment not tied to one disease
+- name: Lifestyle, environment and demographics
+  description: Age, smoking, ethnic group, socioeconomic status, air pollution
+- name: Other
+  description: Anything that fits none of the above, e.g. transplant, eye, bone

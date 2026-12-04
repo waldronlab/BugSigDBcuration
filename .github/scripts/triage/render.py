@@ -1,0 +1,200 @@
+"""DOI parsing, difficulty index, sanitising and the comment text."""
+
+from __future__ import annotations
+
+import re
+from urllib.parse import quote, urlsplit
+
+MARKER = "<!-- bugsigdb-triage v1 -->"
+DOI_HEADING = "### The Digital Object Identifier (DOI)"
+DOI_RE = re.compile(r'^10\.\d{4,9}/[^\s"]+$')
+
+
+# --- DOI --------------------------------------------------------------------
+
+
+def parse_doi(body: str) -> str | None:
+    """Read the DOI from the issue form's DOI section. None if absent or
+    not a DOI."""
+    if not body or DOI_HEADING not in body:
+        return None
+    after = body.split(DOI_HEADING, 1)[1]
+    section = after.split("\n### ", 1)[0]
+    for line in section.splitlines():
+        line = line.strip().strip("<>").strip()
+        if not line or line == "_No response_":
+            continue
+        doi = re.sub(r"^(https?://)?(dx\.)?doi\.org/", "", line, flags=re.I)
+        doi = re.sub(r"^doi:\s*", "", doi, flags=re.I).strip().rstrip(".")
+        return doi if DOI_RE.match(doi) else None
+    return None
+
+
+# --- Difficulty index -------------------------------------------------------
+
+DIFFICULTY_EXPLAINED = (
+    "1 + points for likely experiments (0-1: 0, 2-3: 1, 4-9: 2, 10+: 3), "
+    "main-text figures and tables (0-4: 0, 5-8: 1, 9+: 2), "
+    "supplementary files (0: 0, 1-3: 1, 4+: 2) and "
+    "length (<4,000 words: 0, 4,000-8,000: 1, >8,000: 2)"
+)
+
+
+def _band(x: int, cuts: list[int]) -> int:
+    """Number of cut-offs that x reaches."""
+    return sum(x >= c for c in cuts)
+
+
+def difficulty(experiments: int, figs_tables: int, supps: int, words: int) -> tuple[int, str]:
+    score = 1
+    score += _band(experiments, [2, 4, 10])
+    score += _band(figs_tables, [5, 9])
+    score += _band(supps, [1, 4])
+    score += _band(words, [4000, 8001])
+    label = "easy" if score <= 4 else "medium" if score <= 6 else "hard"
+    return score, label
+
+
+# --- Sanitising -------------------------------------------------------------
+
+
+def clean(s, limit: int = 80) -> str:
+    """Make an outside string safe to put in a comment: no HTML, no markdown
+    or link syntax, no @mentions, no #refs, one line, length-limited."""
+    s = str(s or "")
+    s = re.sub(r"<[^>]*>", " ", s)
+    s = re.sub(r"[\x00-\x1f\x7f]", " ", s)
+    s = re.sub(r"[`*_\[\]<>|~\\!]", "", s)
+    s = re.sub(r"https?://\S+|\bwww\.\S+", "", s, flags=re.I)
+    s = s.replace("@", "@\u200b").replace("#", "#\u200b")
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > limit:
+        s = s[: limit - 1].rstrip() + "…"
+    return s
+
+
+def safe_url(url: str) -> str | None:
+    """Return url if it is a plain https URL safe to put in a markdown link."""
+    if not url or len(url) > 500:
+        return None
+    parts = urlsplit(url)
+    if parts.scheme != "https" or not parts.netloc:
+        return None
+    if re.search(r"[\s()<>\[\]\"'`]", url):
+        return None
+    return url
+
+
+# --- Comment ----------------------------------------------------------------
+
+LOCATION_LABEL = {
+    "main_table": "table in main text",
+    "main_figure": "figure in main text",
+    "supplement": "supplementary file",
+    "text": "text",
+}
+
+SOURCE_LABEL = {
+    "jats": "full text from PubMed Central",
+    "pdf": "full text from an open-access PDF found by Unpaywall",
+    "abstract": "title and abstract only; the full text could not be read",
+}
+
+
+def links(paper) -> list[str]:
+    out = [f"[DOI](https://doi.org/{quote(paper.doi, safe='/')})"]
+    if re.fullmatch(r"\d+", paper.pmid or ""):
+        out.append(f"[PubMed](https://pubmed.ncbi.nlm.nih.gov/{paper.pmid}/)")
+    if re.fullmatch(r"PMC\d+", paper.pmcid or ""):
+        out.append(f"[PubMed Central](https://pmc.ncbi.nlm.nih.gov/articles/{paper.pmcid}/)")
+    if re.fullmatch(r"\d+", paper.pmid or ""):
+        out.append(f"[Europe PMC](https://europepmc.org/article/MED/{paper.pmid})")
+    elif re.fullmatch(r"PMC\d+", paper.pmcid or ""):
+        out.append(f"[Europe PMC](https://europepmc.org/article/PMC/{paper.pmcid})")
+    up = safe_url(paper.unpaywall_url)
+    if up:
+        out.append(f"[Open-access copy (Unpaywall)]({up})")
+    return out
+
+
+def _direction_summary(experiments: list[dict]) -> str:
+    n = {"both": 0, "increased": 0, "decreased": 0, "unclear": 0}
+    for e in experiments:
+        n[e.get("direction", "unclear")] = n.get(e.get("direction", "unclear"), 0) + 1
+    words = {
+        "both": "increased and decreased taxa",
+        "increased": "increased taxa only",
+        "decreased": "decreased taxa only",
+        "unclear": "direction unclear",
+    }
+    parts = [f"{n[k]} {words[k]}" for k in ("both", "increased", "decreased", "unclear") if n[k]]
+    return ", ".join(parts)
+
+
+def _n(k: int, word: str) -> str:
+    return f"{k} {word}" + ("" if k == 1 else "s")
+
+
+def merged_counts(paper, answer: dict) -> dict:
+    """Counts from JATS where we have them, otherwise the model's."""
+    c = {k: answer.get(k) for k in ("word_count", "n_figures", "n_tables", "n_supplementary")}
+    c.update({k: v for k, v in (paper.counts or {}).items() if v is not None})
+    return {k: max(0, int(v or 0)) for k, v in c.items()}
+
+
+def comment(paper, answer: dict, model: str, valid_groups: list[str]) -> str:
+    host = answer.get("host")
+    host = host if host in ("human", "animal", "other") else "unclear"
+    groups = list(dict.fromkeys(g for g in answer.get("disease_groups", []) if g in valid_groups))
+    lines = [
+        MARKER,
+        "### Triage (automated, please check)",
+        "",
+        f"**Host:** {host}",
+        f"**Disease groups:** {', '.join(groups) if groups else 'none chosen'}",
+        "",
+    ]
+
+    if paper.source == "abstract":
+        lines += [
+            f"**What there is to curate** ({SOURCE_LABEL['abstract']})",
+            "- Counts need the full text, so none are given.",
+        ]
+    else:
+        exps = answer.get("experiments") or []
+        c = merged_counts(paper, answer)
+        locs = []
+        for loc in answer.get("result_locations") or []:
+            kind = LOCATION_LABEL.get(loc.get("kind"), "")
+            name = clean(loc.get("name"), 40)
+            item = name if kind == "text" and "text" in name.lower() else f"{name} ({kind})"
+            if name and kind and item not in locs:
+                locs.append(item)
+        score, label = difficulty(
+            len(exps), c["n_figures"] + c["n_tables"], c["n_supplementary"], c["word_count"]
+        )
+        n_exp = len(exps)
+        exp_line = f"- Likely experiments: {n_exp}"
+        if n_exp:
+            exp_line += f" ({_direction_summary(exps)})"
+        lines += [
+            f"**What there is to curate** ({SOURCE_LABEL[paper.source]})",
+            exp_line,
+            f"- Results in: {'; '.join(locs[:12]) if locs else 'not found'}",
+            f"- Length: about {c['word_count']:,} words; {_n(c['n_figures'], 'figure')}, "
+            f"{_n(c['n_tables'], 'table')}, {_n(c['n_supplementary'], 'supplementary file')}",
+            f"- Difficulty index: **{score}/10 ({label})**",
+        ]
+    lines += [
+        "",
+        f"**Links:** {' · '.join(links(paper))}",
+        "",
+        "<details><summary>How this was made</summary>",
+        "",
+        f"Written by a script using {clean(model, 40)} "
+        "([#2220](https://github.com/waldronlab/BugSigDBcuration/issues/2220)). "
+        "Counts are estimates to help choose papers; check them against the paper. "
+        f"Difficulty index = {DIFFICULTY_EXPLAINED}; 1-4 easy, 5-6 medium, 7-10 hard.",
+        "</details>",
+    ]
+    return "\n".join(lines) + "\n"
