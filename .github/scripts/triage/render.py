@@ -9,7 +9,7 @@ MARKER = "<!-- bugsigdb-triage v1 -->"
 DOI_HEADING = "### The Digital Object Identifier (DOI)"
 DOI_RE = re.compile(r'^10\.\d{4,9}/[^\s"]+$')
 
-SOURCE_RE = re.compile(r"^<!-- source: (jats|pdf|abstract|attachment (\d+)) -->$", re.M)
+SOURCE_RE = re.compile(r"^<!-- source: (jats|pdf|abstract|bugsigdb|attachment (\d+)) -->$", re.M)
 
 
 def triage_source(body: str) -> tuple[str, str]:
@@ -213,6 +213,44 @@ def comment(paper, answer: dict, model: str, valid_groups: list[str]) -> str:
         "([#2220](https://github.com/waldronlab/BugSigDBcuration/issues/2220)). "
         "Counts are estimates to help choose papers; check them against the paper. "
         f"Difficulty index = {DIFFICULTY_EXPLAINED}; 1-4 easy, 5-6 medium, 7-10 hard.",
+        "</details>",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def curated_comment(paper, studies: list, export_stamp: str, attachment: dict | None = None) -> str:
+    """Comment for a paper that is already in BugSigDB: what is curated and
+    whether it is reviewed, instead of estimates."""
+    study = studies[0]
+    curators = ", ".join(clean(c, 40) for c in study.curators[:6]) or "not recorded"
+    if len(study.curators) > 6:
+        curators += f" and {len(study.curators) - 6} more"
+    lines = [
+        MARKER,
+        "<!-- source: bugsigdb -->",
+        "### Triage (automated, please check)",
+        "",
+        f"**Already in BugSigDB:** [{clean(study.name, 60)}]({study.url}). "
+        "This issue is probably for reviewing it, or a duplicate of an earlier one.",
+        "",
+        f"- {_n(study.experiments, 'experiment')} and {_n(study.signatures, 'signature')}; "
+        f"review state: {study.review}",
+        f"- Curated by: {curators}",
+    ]
+    if len(studies) > 1:
+        others = ", ".join(f"[{clean(s.name, 60)}]({s.url})" for s in studies[1:5])
+        lines.append(f"- Also in BugSigDB as {others}: the paper may have been curated twice")
+    if attachment and safe_url(attachment.get("url", "")):
+        lines.append(f"- [PDF attached to this issue]({attachment['url']})")
+    lines += [
+        "",
+        f"**Links:** {' · '.join(links(paper))}",
+        "",
+        "<details><summary>How this was made</summary>",
+        "",
+        f"From the BugSigDB export of {clean(export_stamp.replace('_', ' '), 30) or 'today'}, by a script "
+        "([#2220](https://github.com/waldronlab/BugSigDBcuration/issues/2220)). "
+        "Rerun the triage workflow on this issue to update it.",
         "</details>",
     ]
     return "\n".join(lines) + "\n"

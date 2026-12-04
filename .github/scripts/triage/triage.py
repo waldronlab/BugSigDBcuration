@@ -30,7 +30,8 @@ import yaml
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from render import MARKER, comment, parse_doi, triage_source  # noqa: E402
+from bugsigdb import load_export  # noqa: E402
+from render import MARKER, comment, curated_comment, parse_doi, triage_source  # noqa: E402
 from retrieve import Paper, client, download_pdf, fetch_paper  # noqa: E402
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
@@ -244,11 +245,22 @@ def use_attachment(paper: Paper, attachment: dict | None, http=None) -> bool:
 
 
 def triage_doi(doi: str, model: str, anthropic_client=None, http=None, attachment=None,
-               require_attachment: bool = False):
+               require_attachment: bool = False, export=None):
     """Returns (paper, answer, usage, comment); answer etc. are None when
     there is nothing to send to the model, or, with require_attachment, when
-    the attached PDF is not what the triage would be made from."""
-    paper = fetch_paper(doi, http=http)
+    the attached PDF is not what the triage would be made from.
+
+    A paper already in BugSigDB (export) gets a summary of its curation and
+    no model call; with require_attachment, nothing."""
+    studies = export.find(doi=doi) if export else []
+    paper = fetch_paper(doi, http=http, allow_pdf=not studies)
+    if export and not studies and paper.pmid:
+        studies = export.find(pmid=paper.pmid)
+    if studies:
+        if require_attachment:
+            paper.notes.append(f"already in BugSigDB as {studies[0].name}")
+            return paper, None, None, None
+        return paper, None, None, curated_comment(paper, studies, export.stamp, attachment)
     used = use_attachment(paper, attachment, http)
     if require_attachment and not used:
         return paper, None, None, None
@@ -405,6 +417,9 @@ def main(argv=None) -> int:
             existing = find_triage(comments)
             if existing:
                 source, used = triage_source(existing.get("body") or "")
+                if source == "bugsigdb":
+                    print("The paper is already in BugSigDB; nothing to do.")
+                    return 0
                 if used == attachment["id"]:
                     print(f"Attachment {used} was already used; nothing to do.")
                     return 0
@@ -431,10 +446,16 @@ def main(argv=None) -> int:
         print(json.dumps(info, indent=2))
         return 0
 
+    try:
+        export = load_export()
+    except Exception as e:  # triage without it rather than not at all
+        print(f"::warning::BugSigDB export not available ({type(e).__name__}: {e}); triaging without it.")
+        export = None
     paper, answer, usage, body = triage_doi(
-        doi, args.model, attachment=attachment, require_attachment=bool(args.comment))
+        doi, args.model, attachment=attachment, require_attachment=bool(args.comment), export=export)
     if args.comment and body is None:
-        print("The attached PDF was not used (full text found, or the PDF could not be read):",
+        print("The attached PDF was not used (already curated, full text found, or the PDF "
+              "could not be read):",
               "; ".join(paper.notes) or "no notes", "- leaving the triage as it is.")
         return 0
     if body is None:
