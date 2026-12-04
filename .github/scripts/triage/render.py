@@ -27,6 +27,28 @@ def triage_source(body: str) -> tuple[str, str]:
 # --- DOI --------------------------------------------------------------------
 
 
+def parse_form_pmid(body: str) -> str:
+    """PMID (8 digits) from the full form's "Pubmed ID" section, or "".
+    Accepts "PMID: 12345678" or a PubMed link there too."""
+    m = re.search(r"^### Pubmed ID[ \t]*\n(.*?)(?=^### |\Z)", body or "", re.M | re.S)
+    if not m:
+        return ""
+    found = re.search(r"(?<!\d)(\d{8})(?!\d)", m.group(1))
+    return found.group(1) if found else ""
+
+
+def add_duplicates(body: str, others: list[dict]) -> str:
+    """Note other issues about the same paper, before the links."""
+    if not others:
+        return body
+    refs = ", ".join(f"#{o['number']} ({o['state']})" for o in others[:10])
+    line = f"**Possibly the same paper as:** {refs}\n\n"
+    for anchor in ("**Links:**", "<details>"):
+        if anchor in body:
+            return body.replace(anchor, line + anchor, 1)
+    return body.rstrip("\n") + "\n\n" + line
+
+
 def parse_doi(body: str) -> str | None:
     """Read the DOI from the issue form's DOI section. None if absent or
     not a DOI."""

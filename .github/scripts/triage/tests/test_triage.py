@@ -328,20 +328,31 @@ def test_comment_records_attachment():
 class _Issue:
     """Fake GitHub API for main(): one issue, its comments, and writes."""
 
-    def __init__(self, comments):
+    def __init__(self, comments, search=None, body=None):
         self.comments = comments
+        self.search = search or {}  # term -> [items]
+        self.body = body or DOI_FORM.format("10.1089/chi.2015.0194")
         self.writes = []
+        self.queries = []
 
     def client(self):
         def handler(request):
             path = request.url.path
             if request.method == "GET" and path.endswith("/comments"):
                 return httpx.Response(200, json=self.comments)
+            if request.method == "GET" and path == "/search/issues":
+                q = request.url.params["q"]
+                self.queries.append(q)
+                items = {}
+                for term, hits in self.search.items():
+                    if f'"{term}"' in q:
+                        items.update({h["number"]: h for h in hits})
+                return httpx.Response(200, json={"items": list(items.values())})
             if request.method == "GET":
                 return httpx.Response(200, json={
                     "labels": [{"name": "paper to curate"}], "user": {"type": "User"},
-                    "body": DOI_FORM.format("10.1089/chi.2015.0194")})
-            self.writes.append((request.method, path))
+                    "body": self.body})
+            self.writes.append((request.method, path, request.content))
             return httpx.Response(200, json={"html_url": "u"})
         return httpx.Client(base_url="https://api.github.com", transport=httpx.MockTransport(handler))
 
@@ -354,7 +365,7 @@ def _run_main(monkeypatch, comments, comment_id, paper=None):
 
     monkeypatch.setattr(triage, "load_export", lambda: None)
 
-    def fake_triage_doi(doi, model, attachment=None, require_attachment=False, export=None):
+    def fake_triage_doi(doi, model, attachment=None, require_attachment=False, export=None, form_pmid=""):
         calls.append(attachment)
         p = paper or Paper(doi=doi, source="pdf", attachment_id=attachment["id"] if attachment else "")
         if require_attachment and not p.attachment_id:
@@ -401,7 +412,7 @@ def test_new_pdf_redoes_abstract_triage(monkeypatch):
     ]
     writes, calls = _run_main(monkeypatch, comments, 10)
     assert calls[0]["id"] == "35855680"
-    assert writes == [("PATCH", "/repos/waldronlab/BugSigDBcuration/issues/comments/1")]
+    assert [w[:2] for w in writes] == [("PATCH", "/repos/waldronlab/BugSigDBcuration/issues/comments/1")]
 
 
 def test_unreadable_pdf_ends_silently(monkeypatch):
@@ -451,12 +462,12 @@ def test_newest_trusted_pdf_used_on_dispatch(monkeypatch):
     monkeypatch.setattr(triage, "gh", fake.client)
     seen = []
     monkeypatch.setattr(triage, "load_export", lambda: None)
-    monkeypatch.setattr(triage, "triage_doi", lambda doi, model, attachment=None, require_attachment=False, export=None:
+    monkeypatch.setattr(triage, "triage_doi", lambda doi, model, attachment=None, require_attachment=False, export=None, form_pmid="":
                         (seen.append((attachment["id"], require_attachment)),
                          Paper(doi=doi), {}, {}, MARKER)[1:])
     assert triage.main(["--issue", "1", "--post"]) == 0
     assert seen == [("2", False)]
-    assert fake.writes == [("POST", "/repos/waldronlab/BugSigDBcuration/issues/1/comments")]
+    assert [w[:2] for w in fake.writes] == [("POST", "/repos/waldronlab/BugSigDBcuration/issues/1/comments")]
 
 
 def test_comment_run_ignores_own_full_text(monkeypatch):
@@ -605,7 +616,7 @@ def test_main_triages_without_export(monkeypatch, capsys):
     monkeypatch.setattr(triage, "load_export", broken)
     got = {}
 
-    def fake_triage_doi(doi, model, attachment=None, require_attachment=False, export="unset"):
+    def fake_triage_doi(doi, model, attachment=None, require_attachment=False, export="unset", form_pmid=""):
         got["export"] = export
         return Paper(doi=doi), {}, {}, MARKER
 
@@ -627,3 +638,169 @@ def test_normalize_doi_matches_bugsigdbexports():
                    "10.3389/fmicb.2022.875101", "10.1038/s41531-026-01332-9", "", ""]
     assert doi_key("https://doi.org/10.1089/CHI.2015.0194") == "10.1089/chi.2015.0194"
     assert doi_key("NA") == ""
+
+
+# --- Other issues about the same paper -----------------------------------------
+
+from render import add_duplicates, parse_form_pmid  # noqa: E402
+
+
+def test_parse_form_pmid():
+    assert parse_form_pmid(FULL_FORM.replace("\n123\n", "\n27007700\n")) == "27007700"
+    assert parse_form_pmid(FULL_FORM.replace("\n123\n", "\nPMID: 27007700\n")) == "27007700"
+    assert parse_form_pmid(FULL_FORM.replace("\n123\n", "\nhttps://pubmed.ncbi.nlm.nih.gov/27007700/\n")) == "27007700"
+    assert parse_form_pmid(FULL_FORM) == ""  # "123" is not a PMID
+    assert parse_form_pmid(FULL_FORM.replace("\n123\n", "\n_No response_\n")) == ""
+    assert parse_form_pmid(DOI_FORM.format("10.1/x")) == ""
+
+
+def test_add_duplicates():
+    body = "x\n\n**Links:** [DOI](u)\n"
+    out = add_duplicates(body, [{"number": 5, "state": "open"}, {"number": 9, "state": "closed"}])
+    assert "**Possibly the same paper as:** #5 (open), #9 (closed)\n\n**Links:**" in out
+    assert add_duplicates(body, []) == body
+
+
+def _dup_main(monkeypatch, search, body=None, pmid="27007700"):
+    fake = _Issue([], search=search, body=body)
+    monkeypatch.setattr(triage, "gh", fake.client)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(triage, "load_export", lambda: None)
+    got = {}
+
+    def fake_triage_doi(doi, model, attachment=None, require_attachment=False, export=None, form_pmid=""):
+        got["form_pmid"] = form_pmid
+        return Paper(doi=doi, pmid=pmid), {}, {}, "x\n\n**Links:** l\n"
+
+    monkeypatch.setattr(triage, "triage_doi", fake_triage_doi)
+    assert triage.main(["--issue", "2222", "--post"]) == 0
+    return fake, got
+
+
+def test_same_paper_by_doi_or_pmid_labels_and_notes(monkeypatch):
+    search = {
+        "10.1089/chi.2015.0194": [
+            {"number": 2222, "state": "open", "body": "self"},
+            {"number": 100, "state": "closed", "body": DOI_FORM.format("https://doi.org/10.1089/CHI.2015.0194")},
+            # a longer DOI that search would also return
+            {"number": 101, "state": "open", "body": DOI_FORM.format("10.1089/chi.2015.0194.s001")},
+        ],
+        "27007700": [
+            {"number": 50, "state": "open", "body": "### Pubmed ID\n\n27007700\n"},
+            # an attachment id that happens to equal the PMID
+            {"number": 60, "state": "open", "body": "https://github.com/user-attachments/files/27007700/x.pdf"},
+        ],
+    }
+    fake, _ = _dup_main(monkeypatch, search)
+    assert len(fake.queries) == 1
+    assert '("10.1089/chi.2015.0194" OR "27007700")' in fake.queries[0]
+    assert 'label:"paper to curate"' in fake.queries[0]
+    post = [w for w in fake.writes if w[1].endswith("/comments")][0]
+    assert b"#50 (open), #100 (closed)" in post[2]
+    assert b"#2222" not in post[2] and b"#101" not in post[2] and b"#60" not in post[2]
+    writes = [w[1] for w in fake.writes]
+    assert writes.index("/repos/waldronlab/BugSigDBcuration/issues/2222/comments") < \
+        writes.index("/repos/waldronlab/BugSigDBcuration/issues/2222/labels")
+    label = [w for w in fake.writes if w[1].endswith("/labels")]
+    assert b"possible duplicate" in label[0][2]
+
+
+def test_pmid_found_in_curation_comment(monkeypatch):
+    """Old issues give the PMID only in curation.yml's comment."""
+    search = {"27007700": [{"number": 70, "state": "closed", "body": "### Study Title\n\nx"}]}
+    fake = _Issue([{"id": 1, "body": "\n  ### PMID\n  27007700\n", "author_association": "NONE",
+                    "user": {"login": "github-actions[bot]", "type": "Bot"}}], search=search)
+    monkeypatch.setattr(triage, "gh", fake.client)
+    assert triage.same_paper_issues(fake.client(), "o/r", 2222, "10.9999/none", "27007700") == \
+        [{"number": 70, "state": "closed"}]
+
+
+def test_mentions_bounds():
+    m = triage._mentions
+    assert m("https://doi.org/10.1000/abc", "10.1000/abc", "")
+    assert m("DOI 10.1000/ABC.", "10.1000/abc", "")
+    assert not m("10.1000/abc.2", "10.1000/abc", "")
+    assert not m("10.1000/abcd", "10.1000/abc", "")
+    assert m("PMID: 27007700", "", "27007700")
+    assert m("https://pubmed.ncbi.nlm.nih.gov/27007700/", "", "27007700")
+    assert not m("files/27007700/x.pdf", "", "27007700")
+    assert not m("PMID: 270077001", "", "27007700")
+
+
+def test_label_failure_keeps_comment(monkeypatch, capsys):
+    search = {"10.1089/chi.2015.0194": [{"number": 100, "state": "closed",
+                                         "body": DOI_FORM.format("10.1089/chi.2015.0194")}]}
+    fake = _Issue([], search=search)
+
+    def client():
+        def handler(request):
+            if request.url.path.endswith("/labels"):
+                return httpx.Response(403, json={})
+            return fake.client()._transport.handle_request(request)
+        return httpx.Client(base_url="https://api.github.com", transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(triage, "gh", client)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(triage, "load_export", lambda: None)
+    monkeypatch.setattr(triage, "triage_doi", lambda doi, model, **kw: (Paper(doi=doi), {}, {}, "b **Links:** l"))
+    assert triage.main(["--issue", "2222", "--post"]) == 0
+    assert "Could not add the 'possible duplicate' label" in capsys.readouterr().out
+    assert [w for w in fake.writes if w[1].endswith("/comments")]
+
+
+def test_search_retries_once_when_rate_limited(monkeypatch):
+    n = {"calls": 0}
+
+    def handler(request):
+        n["calls"] += 1
+        if n["calls"] == 1:
+            return httpx.Response(403, headers={"retry-after": "1"}, json={})
+        return httpx.Response(200, json={"items": [{"number": 5}]})
+
+    monkeypatch.setattr(triage.time, "sleep", lambda s: None)
+    api = httpx.Client(base_url="https://api.github.com", transport=httpx.MockTransport(handler))
+    assert triage._search(api, "q") == [{"number": 5}] and n["calls"] == 2
+
+
+def test_add_duplicates_without_links_line():
+    out = add_duplicates("x\n<details>y", [{"number": 5, "state": "open"}])
+    assert out.startswith("x\n**Possibly the same paper as:** #5 (open)")
+    assert add_duplicates("x", [{"number": 5, "state": "open"}]).endswith("#5 (open)\n\n")
+
+
+def test_search_failure_still_posts(monkeypatch, capsys):
+    fake = _Issue([])
+    real = fake.client
+
+    def client():
+        c = real()
+        orig = c.get
+
+        def get(url, **kw):
+            if url == "/search/issues":
+                raise httpx.ConnectError("down")
+            return orig(url, **kw)
+        c.get = get
+        return c
+
+    monkeypatch.setattr(triage, "gh", client)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(triage, "load_export", lambda: None)
+    monkeypatch.setattr(triage, "triage_doi", lambda doi, model, **kw: (Paper(doi=doi, pmid="27007700"), {}, {}, "b **Links:** l"))
+    assert triage.main(["--issue", "2222", "--post"]) == 0
+    assert "::warning::Search for other issues" in capsys.readouterr().out
+    assert [w for w in fake.writes if w[1].endswith("/comments")]
+
+
+def test_form_pmid_only_when_europe_pmc_has_none(monkeypatch):
+    e = parse_export(EXPORT)
+    monkeypatch.setattr(triage, "fetch_paper", lambda doi, http=None, allow_pdf=True: Paper(doi=doi))
+    monkeypatch.setattr(triage, "ask_model", lambda *a, **k: pytest.fail("model called"))
+    paper, answer, usage, body = triage.triage_doi("10.9999/wrong", "m", export=e, form_pmid="27007700")
+    assert "Already in BugSigDB" in body and paper.pmid == "27007700"
+    # a form PMID that disagrees with Europe PMC is ignored
+    monkeypatch.setattr(triage, "fetch_paper",
+                        lambda doi, http=None, allow_pdf=True: Paper(doi=doi, pmid="11111111", title="T"))
+    monkeypatch.setattr(triage, "ask_model", lambda *a, **k: (_answer(), {}))
+    paper, answer, usage, body = triage.triage_doi("10.9999/wrong", "m", export=e, form_pmid="27007700")
+    assert "Already in BugSigDB" not in body and paper.pmid == "11111111"
