@@ -76,7 +76,7 @@ jobs:
           COMMENT_ID: ${{ github.event.comment.id }}
           TRIAGE_MODEL: ${{ vars.TRIAGE_MODEL }}
           UNPAYWALL_EMAIL: ${{ secrets.UNPAYWALL_EMAIL }}  # a secret, so it is masked in public logs
-          MAX_RUNS_PER_DAY: ${{ vars.TRIAGE_MAX_RUNS_PER_DAY || '50' }}
+          MAX_RUNS_PER_DAY: ${{ vars.TRIAGE_MAX_RUNS_PER_DAY || '100' }}
         run: >-
           python -I .github/scripts/triage/triage.py --issue "$ISSUE_NUMBER" --post
           ${COMMENT_ID:+--comment "$COMMENT_ID"}

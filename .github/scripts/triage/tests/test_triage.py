@@ -823,7 +823,7 @@ def test_study_review_values():
 
 # --- Paper details and /triage (curation.yml merged in) ---------------------
 
-from render import NOT_IN_CROSSREF, THANKS, details_comment  # noqa: E402
+from render import HEADING, NOT_IN_CROSSREF, details_comment  # noqa: E402
 from retrieve import crossref_details  # noqa: E402
 
 
@@ -881,8 +881,9 @@ def _paper(**kw):
 
 def test_header_in_triage_comment():
     body = comment(_paper(source="jats"), _answer(), "m", ["Metabolic"])
-    head = body[: body.index("### Triage")]
-    assert THANKS in head and "### Paper" in head
+    head = body[: body.index("**Host:**")]
+    assert body.count("### ") == 1 and head.startswith(MARKER) and HEADING in head
+    assert "Thanks" not in body
     assert "**Gut microbes @​someone**" in head
     assert "Ann Lee et al. · *ChildObes* · 2016" in head
     assert "DOI: `10.1089/chi.2015.0194` · PMID: 27007700" in head
@@ -896,7 +897,7 @@ def test_details_comment():
                                   pmid="", in_crossref=False), "the automated triage failed")
     assert body.startswith(MARKER) and triage_source(body) == ("none", "")
     assert "Title not found" in body and NOT_IN_CROSSREF in body and "PMID" not in body
-    assert "Not done: the automated triage failed." in body and "**Links:**" in body
+    assert "**Triage not done:** the automated triage failed." in body and "**Links:**" in body
     assert "Ann Lee" not in body and " et al." not in body
 
 
@@ -959,7 +960,7 @@ def test_failed_triage_still_gives_details(monkeypatch, capsys):
     code, writes, calls = _rerun(monkeypatch, [_c(10, "/triage")], fail=True)
     assert code == 1 and "Triage failed: RuntimeError" in capsys.readouterr().out
     posted = json.loads(writes[0][2])["body"]
-    assert "<!-- source: none -->" in posted and "Not done: the automated triage failed" in posted
+    assert "<!-- source: none -->" in posted and "Triage not done:** the automated triage failed" in posted
 
 
 def test_failed_triage_keeps_existing_triage(monkeypatch):
@@ -972,7 +973,7 @@ def test_failed_triage_keeps_existing_triage(monkeypatch):
 def test_no_abstract_gives_details(monkeypatch):
     code, writes, calls = _rerun(monkeypatch, [_c(10, "/triage")], body=None)
     assert code == 0
-    assert "Not done: no title or abstract was found" in json.loads(writes[0][2])["body"]
+    assert "Triage not done:** no title or abstract was found" in json.loads(writes[0][2])["body"]
 
 
 def test_pdf_after_details_only_comment_redoes_triage(monkeypatch):
@@ -998,9 +999,9 @@ def test_cap_gives_details_once(monkeypatch):
 def test_links_sit_with_the_identifiers():
     body = comment(_paper(source="jats"), _answer(), "m", ["Metabolic"])
     assert body.count("**Links:**") == 1
-    assert body.index("PMID: 27007700") < body.index("**Links:**") < body.index("### Triage")
+    assert body.index("PMID: 27007700") < body.index("**Links:**") < body.index("**Host:**")
     dup = add_duplicates(body, [{"number": 5, "state": "open"}])
-    assert dup.index("#5 (open)") < dup.index("### Triage")
+    assert dup.index("#5 (open)") < dup.index("**Host:**")
 
 
 def test_byline_cannot_make_a_heading():

@@ -123,7 +123,7 @@ def safe_url(url: str) -> str | None:
 
 # --- Comment ----------------------------------------------------------------
 
-THANKS = "👋 Thanks for submitting!"
+HEADING = "### Automated triage (please check)"
 RERUN = "Anyone with write access can comment `/triage` to run it again."
 NOT_IN_CROSSREF = (
     "⚠️ Crossref has no record of this DOI. Please check that it is correct; if it is, "
@@ -162,7 +162,8 @@ def links(paper) -> list[str]:
 
 
 def paper_header(paper) -> list[str]:
-    """The paper's details, as the old curation.yml comment gave them: title,
+    """The heading and the paper's details, as the old curation.yml comment
+    gave them: title,
     first author, journal, year, DOI and PMID. Also what the search for
     other issues about the same paper reads (the DOI and "PMID: ")."""
     title = clean(paper.title, 300)
@@ -175,7 +176,7 @@ def paper_header(paper) -> list[str]:
     ids = [f"DOI: `{paper.doi.replace('`', '')}`"]
     if re.fullmatch(r"\d+", paper.pmid or ""):
         ids.append(f"PMID: {paper.pmid}")
-    lines = [THANKS, "", "### Paper"]
+    lines = [HEADING]
     lines.append(f"**{title}**" if title else "Title not found")
     if byline:
         # escaped so a line of - or = cannot make the title a heading
@@ -193,9 +194,7 @@ def details_comment(paper, reason: str) -> str:
         MARKER,
         "<!-- source: none -->",
         *paper_header(paper),
-        "### Triage",
-        "",
-        f"Not done: {reason}. {RERUN}",
+        f"**Triage not done:** {reason}. {RERUN}",
     ]
     return "\n".join(lines) + "\n"
 
@@ -234,8 +233,6 @@ def comment(paper, answer: dict, model: str, valid_groups: list[str]) -> str:
         MARKER,
         f"<!-- source: {source}{' ' + paper.attachment_id if paper.attachment_id else ''} -->",
         *paper_header(paper),
-        "### Triage (automated, please check)",
-        "",
         f"**Host:** {host}",
         f"**Disease groups:** {', '.join(groups) if groups else 'none chosen'}",
         "",
@@ -296,8 +293,6 @@ def curated_comment(paper, studies: list, export_stamp: str, attachment: dict | 
         MARKER,
         "<!-- source: bugsigdb -->",
         *paper_header(paper),
-        "### Triage (automated, please check)",
-        "",
         f"**Already in BugSigDB:** [{clean(study.name, 60)}]({study.url}). "
         "This issue is probably for reviewing it, or a duplicate of an earlier one.",
         "",
