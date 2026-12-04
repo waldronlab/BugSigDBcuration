@@ -49,13 +49,12 @@ class Study:
 
     @property
     def review(self) -> str:
-        """Review state of the study. The wiki sets it for the whole study."""
+        """Review state of the study page. The export copies it onto every row
+        and has none for experiments or signatures (BugSigDBExports#80)."""
         if "Incorrect" in self.states:
             return "marked incorrect"
-        if self.states == {"Reviewed"}:
-            return "reviewed"
         if "Reviewed" in self.states:
-            return "partly reviewed"
+            return "reviewed"
         return "not yet reviewed"
 
     @property
