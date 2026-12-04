@@ -352,7 +352,9 @@ def _run_main(monkeypatch, comments, comment_id, paper=None):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     calls = []
 
-    def fake_triage_doi(doi, model, attachment=None, require_attachment=False):
+    monkeypatch.setattr(triage, "load_export", lambda: None)
+
+    def fake_triage_doi(doi, model, attachment=None, require_attachment=False, export=None):
         calls.append(attachment)
         p = paper or Paper(doi=doi, source="pdf", attachment_id=attachment["id"] if attachment else "")
         if require_attachment and not p.attachment_id:
@@ -448,7 +450,8 @@ def test_newest_trusted_pdf_used_on_dispatch(monkeypatch):
     fake = _Issue(comments)
     monkeypatch.setattr(triage, "gh", fake.client)
     seen = []
-    monkeypatch.setattr(triage, "triage_doi", lambda doi, model, attachment=None, require_attachment=False:
+    monkeypatch.setattr(triage, "load_export", lambda: None)
+    monkeypatch.setattr(triage, "triage_doi", lambda doi, model, attachment=None, require_attachment=False, export=None:
                         (seen.append((attachment["id"], require_attachment)),
                          Paper(doi=doi), {}, {}, MARKER)[1:])
     assert triage.main(["--issue", "1", "--post"]) == 0
@@ -458,7 +461,7 @@ def test_newest_trusted_pdf_used_on_dispatch(monkeypatch):
 
 def test_comment_run_ignores_own_full_text(monkeypatch):
     """No triage yet, paper has full text: the comment run must not post."""
-    monkeypatch.setattr(triage, "fetch_paper", lambda doi, http=None: Paper(doi=doi, source="jats", text="t"))
+    monkeypatch.setattr(triage, "fetch_paper", lambda doi, http=None, allow_pdf=True: Paper(doi=doi, source="jats", text="t"))
     called = []
     monkeypatch.setattr(triage, "ask_model", lambda *a, **k: called.append(1))
     paper, answer, usage, body = triage.triage_doi(
@@ -467,7 +470,7 @@ def test_comment_run_ignores_own_full_text(monkeypatch):
 
 
 def test_comment_run_rejected_pdf_posts_nothing(monkeypatch):
-    monkeypatch.setattr(triage, "fetch_paper", lambda doi, http=None: Paper(doi=doi, source="abstract", title="T"))
+    monkeypatch.setattr(triage, "fetch_paper", lambda doi, http=None, allow_pdf=True: Paper(doi=doi, source="abstract", title="T"))
     monkeypatch.setattr(triage, "download_pdf", lambda http, url: b"%PDF-1.4")
     bad = anthropic.BadRequestError(
         "too many pages", response=httpx.Response(400, request=httpx.Request("POST", "https://x")), body=None)
@@ -493,3 +496,121 @@ def test_new_pdf_replaces_earlier_attachment(monkeypatch):
     ]
     writes, calls = _run_main(monkeypatch, comments, 10)
     assert calls[0]["id"] == "35855680" and writes[0][0] == "PATCH"
+
+
+# --- Papers already in BugSigDB ----------------------------------------------
+
+from bugsigdb import parse_export  # noqa: E402
+from render import curated_comment  # noqa: E402
+
+EXPORT = """# BugSigDB 2026-12-04_16:04_UTC, License: CC BY 4.0, URL: https://bugsigdb.org
+BSDB ID,Study,PMID,DOI,Experiment,Signature page name,Review state,Curator,Description
+bsdb:27007700/1/1,27007700,27007700,https://doi.org/10.1089/CHI.2015.0194,Experiment 1,Signature 1,NA,Marianthi Thomatos,"a, b"
+bsdb:27007700/1/2,27007700,27007700,https://doi.org/10.1089/CHI.2015.0194,Experiment 1,Signature 2,NA,Uchechukwu,"line
+two"
+bsdb:27007700/2/1,27007700,27007700,https://doi.org/10.1089/CHI.2015.0194,Experiment 2,Signature 1,NA,Uchechukwu,x
+bsdb:27007700/3/NA,27007700,27007700,https://doi.org/10.1089/CHI.2015.0194,Experiment 3,NA,NA,@someone,x
+bsdb:11/1/1,Study 11,NA,doi: 10.1234/ABC.,Experiment 1,Signature 1,Reviewed,NA,x
+bsdb:12/1/NA,Study 12,NA,10.2345/empty,Experiment 1,NA,Incorrect,NA,x
+bsdb:13/1/1,10.1038 s41522-026-01144-y,555,10.1234/abc,Experiment 1,Signature 1,Reviewed,NA,x
+"""
+
+
+def test_parse_export_counts():
+    e = parse_export(EXPORT)
+    assert e.stamp == "2026-12-04_16:04_UTC"
+    [s] = e.find(doi="10.1089/chi.2015.0194")
+    assert (s.experiments, s.signatures, s.review) == (3, 3, "not yet reviewed")
+    assert s.curators == ["Marianthi Thomatos", "Uchechukwu", "@someone"]
+    assert s.url == "https://bugsigdb.org/27007700"
+    assert e.find(pmid="27007700") == [s]
+    # prefixed DOIs; two studies from one paper
+    assert [x.name for x in e.find(doi="10.1234/abc")] == ["Study 11", "10.1038 s41522-026-01144-y"]
+    assert e.studies["Study 11"].url == "https://bugsigdb.org/Study_11"
+    assert e.studies["10.1038 s41522-026-01144-y"].url == "https://bugsigdb.org/10.1038_s41522-026-01144-y"
+    # a study without signatures keeps its review state
+    [z] = e.find(doi="10.2345/empty")
+    assert (z.signatures, z.review) == (0, "marked incorrect")
+    assert e.find(doi="10.1/none") == [] and e.find(pmid="NA") == []
+
+
+def test_parse_export_rejects_changed_format():
+    with pytest.raises(ValueError, match="lacks columns"):
+        parse_export("# BugSigDB x\nStudy,Doi\n1,2\n")
+    with pytest.raises(ValueError, match="no studies"):
+        parse_export("BSDB ID,Study,PMID,DOI,Experiment,Signature page name,Review state,Curator\n")
+
+
+def test_load_export_http_error():
+    from bugsigdb import load_export
+    http = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(404)))
+    with pytest.raises(httpx.HTTPStatusError):
+        load_export(http)
+
+
+def test_curated_comment():
+    e = parse_export(EXPORT)
+    p = Paper(doi="10.1089/chi.2015.0194", pmid="27007700")
+    body = curated_comment(p, e.find(pmid="27007700"), "2026-12-04_16:04_UTC", {"id": "1", "url": PDF_URL})
+    assert body.startswith(MARKER + "\n<!-- source: bugsigdb -->")
+    assert "[27007700](https://bugsigdb.org/27007700)" in body
+    assert "3 experiments and 3 signatures; review state: not yet reviewed" in body
+    assert "@someone" not in body and "@\u200bsomeone" in body
+    assert f"[PDF attached to this issue]({PDF_URL})" in body
+    assert "export of 2026-12-04 16:04 UTC," in body
+    assert triage_source(body) == ("bugsigdb", "")
+    body = curated_comment(Paper(doi="10.1234/abc"), e.find(doi="10.1234/abc"), "")
+    assert "Also in BugSigDB as [10.1038 s41522-026-01144-y](https://bugsigdb.org/10.1038_s41522-026-01144-y)" in body
+
+
+def test_curated_paper_skips_model(monkeypatch):
+    e = parse_export(EXPORT)
+    seen = []
+
+    def fake_fetch(doi, http=None, allow_pdf=True):
+        seen.append(allow_pdf)
+        return Paper(doi=doi, pmid="27007700")
+
+    monkeypatch.setattr(triage, "fetch_paper", fake_fetch)
+    monkeypatch.setattr(triage, "ask_model", lambda *a, **k: pytest.fail("model called"))
+    paper, answer, usage, body = triage.triage_doi("10.1089/chi.2015.0194", "m", export=e)
+    assert "Already in BugSigDB" in body and seen == [False]
+    # found by PMID when the DOI differs
+    paper, answer, usage, body = triage.triage_doi("10.9/other", "m", export=e)
+    assert "Already in BugSigDB" in body
+    # a comment with a PDF on a curated paper does nothing
+    paper, answer, usage, body = triage.triage_doi(
+        "10.1089/chi.2015.0194", "m", export=e, attachment={"id": "1", "url": PDF_URL},
+        require_attachment=True)
+    assert body is None
+
+
+def test_comment_on_curated_triage_ends_silently(monkeypatch):
+    comments = [
+        _c(1, MARKER + "\n<!-- source: bugsigdb -->", login=BOT, type_="Bot", assoc="NONE"),
+        _c(10, f"pdf {PDF_URL}"),
+    ]
+    writes, calls = _run_main(monkeypatch, comments, 10)
+    assert writes == [] and calls == []
+
+
+def test_main_triages_without_export(monkeypatch, capsys):
+    fake = _Issue([])
+    monkeypatch.setattr(triage, "gh", fake.client)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+
+    def broken():
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(triage, "load_export", broken)
+    got = {}
+
+    def fake_triage_doi(doi, model, attachment=None, require_attachment=False, export="unset"):
+        got["export"] = export
+        return Paper(doi=doi), {}, {}, MARKER
+
+    monkeypatch.setattr(triage, "triage_doi", fake_triage_doi)
+    assert triage.main(["--issue", "1", "--post"]) == 0
+    assert got["export"] is None
+    assert "::warning::BugSigDB export not available" in capsys.readouterr().out
+    assert fake.writes and fake.writes[0][0] == "POST"
