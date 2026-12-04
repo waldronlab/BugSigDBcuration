@@ -267,7 +267,10 @@ def comment(paper, answer: dict, model: str, valid_groups: list[str]) -> str:
             f"- Results in: {'; '.join(locs[:12]) if locs else 'not found'}",
             f"- Length: about {c['word_count']:,} words; {_n(c['n_figures'], 'figure')}, "
             f"{_n(c['n_tables'], 'table')}, {_n(c['n_supplementary'], 'supplementary file')}",
-            f"- Difficulty index: **{score}/10 ({label})**",
+            # With no experiments found the score would say "easy" for want of
+            # anything to count, so give none
+            f"- Difficulty index: **{score}/10 ({label})**" if n_exp
+            else "- Difficulty index: unknown, as no experiments were found",
         ]
     lines += [
         "",

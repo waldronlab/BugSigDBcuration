@@ -1052,3 +1052,11 @@ def test_details_failure_after_triage_failure(monkeypatch, capsys):
     assert triage.main(["--issue", "2222", "--post"]) == 1
     assert "Could not post the paper's details either" in capsys.readouterr().out
     assert fake.writes == []
+
+
+def test_no_experiments_no_difficulty():
+    """#2172: 0 experiments found must not read as an easy paper."""
+    p = Paper(doi="10.1/x", source="pdf", attachment_id="1")
+    body = comment(p, _answer(experiments=[], result_locations=[]), "m", ["Metabolic"])
+    assert "Difficulty index: unknown, as no experiments were found" in body
+    assert "/10 (" not in body
