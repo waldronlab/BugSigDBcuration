@@ -123,7 +123,7 @@ def safe_url(url: str) -> str | None:
 
 # --- Comment ----------------------------------------------------------------
 
-HEADING = "### Automated triage (please check)"
+HEADING = "### Automated triage"
 RERUN = "Anyone with write access can comment `/triage` to run it again."
 NOT_IN_CROSSREF = (
     "⚠️ Crossref has no record of this DOI. Please check that it is correct; if it is, "
@@ -240,7 +240,7 @@ def comment(paper, answer: dict, model: str, valid_groups: list[str]) -> str:
 
     if paper.source == "abstract":
         lines += [
-            f"**What there is to curate** ({SOURCE_LABEL['abstract']})",
+            f"**LLM estimate of what there is to curate** ({SOURCE_LABEL['abstract']})",
             "- Counts need the full text, so none are given. A member of this repository "
             "can attach the paper's PDF in a new comment, and the triage will be redone from it.",
         ]
@@ -262,7 +262,7 @@ def comment(paper, answer: dict, model: str, valid_groups: list[str]) -> str:
         if n_exp:
             exp_line += f" ({_direction_summary(exps)})"
         lines += [
-            f"**What there is to curate** ({SOURCE_LABEL[source]})",
+            f"**LLM estimate of what there is to curate** ({SOURCE_LABEL[source]})",
             exp_line,
             f"- Results in: {'; '.join(locs[:12]) if locs else 'not found'}",
             f"- Length: about {c['word_count']:,} words; {_n(c['n_figures'], 'figure')}, "
