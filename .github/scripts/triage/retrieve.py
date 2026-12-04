@@ -48,6 +48,13 @@ class Paper:
     notes: list = field(default_factory=list)
     # GitHub file id of a PDF attached to the issue, when that was the full text
     attachment_id: str = ""
+    # From Crossref, for the comment's header; in_crossref is None when
+    # Crossref could not be asked, False when it has no record of the DOI
+    first_author: str = ""
+    n_authors: int = 0
+    journal: str = ""
+    year: str = ""
+    in_crossref: bool | None = None
 
 
 def client() -> httpx.Client:
@@ -253,14 +260,48 @@ def download_pdf(http: httpx.Client, url: str) -> bytes | None:
     return data if data.startswith(b"%PDF") else None
 
 
-# --- Crossref (abstract fallback) ------------------------------------------
+# --- Crossref (header details, abstract fallback) ---------------------------
 
 
 def crossref(http: httpx.Client, doi: str) -> dict | None:
+    """Crossref's record; {} when Crossref has none (a typo, or a DOI from
+    another agency such as mEDRA or CNKI, #2234); None when it failed."""
     r = get(http, f"https://api.crossref.org/works/{quote(doi, safe='/')}")
+    if r.status_code == 404:
+        return {}
     if r.status_code != 200:
         return None
-    return r.json().get("message")
+    return r.json().get("message") or {}
+
+
+def _first(x) -> str:
+    """First item of a Crossref list field, or "" (#2233)."""
+    return strip_html(str(x[0])) if isinstance(x, list) and x and x[0] is not None else ""
+
+
+def crossref_details(cr: dict) -> tuple[str, int, str, str]:
+    """(first author, number of authors, journal, year) from a Crossref
+    record; "" for any that are missing. Organisations such as consortia have only a name."""
+    author = ""
+    authors = [a for a in cr.get("author") or [] if isinstance(a, dict)]
+    if authors:
+        a = authors[0]
+        author = " ".join(strip_html(a.get(k) or "") for k in ("given", "family") if a.get(k)) \
+            or strip_html(a.get("name") or "")
+    parts = (cr.get("issued") or {}).get("date-parts") or []
+    year = _first(parts[0]) if parts and isinstance(parts[0], list) else ""
+    return author, len(authors), _first(cr.get("container-title")), year
+
+
+def pubmed_pmid(http: httpx.Client, doi: str) -> str:
+    """PMID for a DOI from PubMed, when Europe PMC has none; "" if not one
+    unambiguous hit."""
+    r = get(http, "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
+            params={"db": "pubmed", "term": f"{doi}[DOI]", "retmode": "json"})
+    if r.status_code != 200:
+        return ""
+    ids = (r.json().get("esearchresult") or {}).get("idlist") or []
+    return ids[0] if len(ids) == 1 and re.fullmatch(r"\d+", ids[0]) else ""
 
 
 # --- Main entry -------------------------------------------------------------
@@ -321,15 +362,24 @@ def _fetch(doi: str, http: httpx.Client, allow_pdf: bool) -> Paper:
         else:
             p.notes.append("open-access PDF could not be downloaded")
 
-    if not p.abstract or not p.title:
+    try:
+        cr = crossref(http, doi)
+    except (httpx.HTTPError, ValueError):  # ValueError: a 200 that is not JSON
+        cr = None
+    if cr is None:
+        p.notes.append("Crossref lookup failed")
+    else:
+        p.in_crossref = bool(cr)
+        p.first_author, p.n_authors, p.journal, p.year = crossref_details(cr)
+        if not p.title:
+            p.title = _first(cr.get("title"))
+        if not p.abstract and cr.get("abstract"):
+            p.abstract = strip_html(cr["abstract"])
+
+    if not p.pmid:
         try:
-            cr = crossref(http, doi)
-        except httpx.HTTPError:
-            cr = None
-        if cr:
-            if not p.title and cr.get("title"):
-                p.title = strip_html(cr["title"][0])
-            if not p.abstract and cr.get("abstract"):
-                p.abstract = strip_html(cr["abstract"])
+            p.pmid = pubmed_pmid(http, doi)
+        except (httpx.HTTPError, ValueError):
+            p.notes.append("PubMed lookup failed")
 
     return p

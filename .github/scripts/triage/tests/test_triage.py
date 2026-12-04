@@ -328,8 +328,10 @@ def test_comment_records_attachment():
 class _Issue:
     """Fake GitHub API for main(): one issue, its comments, and writes."""
 
-    def __init__(self, comments, search=None, body=None):
+    def __init__(self, comments, search=None, body=None, permission="write", title="[Study]: New Curation"):
         self.comments = comments
+        self.permission = permission
+        self.title = title
         self.search = search or {}  # term -> [items]
         self.body = body or DOI_FORM.format("10.1089/chi.2015.0194")
         self.writes = []
@@ -340,6 +342,10 @@ class _Issue:
             path = request.url.path
             if request.method == "GET" and path.endswith("/comments"):
                 return httpx.Response(200, json=self.comments)
+            if request.method == "GET" and path.endswith("/permission"):
+                if self.permission is None:
+                    return httpx.Response(404, json={})
+                return httpx.Response(200, json={"permission": self.permission})
             if request.method == "GET" and path == "/search/issues":
                 q = request.url.params["q"]
                 self.queries.append(q)
@@ -351,7 +357,7 @@ class _Issue:
             if request.method == "GET":
                 return httpx.Response(200, json={
                     "labels": [{"name": "paper to curate"}], "user": {"type": "User"},
-                    "body": self.body})
+                    "body": self.body, "title": self.title})
             self.writes.append((request.method, path, request.content))
             return httpx.Response(200, json={"html_url": "u"})
         return httpx.Client(base_url="https://api.github.com", transport=httpx.MockTransport(handler))
@@ -707,7 +713,7 @@ def test_same_paper_by_doi_or_pmid_labels_and_notes(monkeypatch):
 
 
 def test_pmid_found_in_curation_comment(monkeypatch):
-    """Old issues give the PMID only in curation.yml's comment."""
+    """Old issues give the PMID only in curation.yml's old comment."""
     search = {"27007700": [{"number": 70, "state": "closed", "body": "### Study Title\n\nx"}]}
     fake = _Issue([{"id": 1, "body": "\n  ### PMID\n  27007700\n", "author_association": "NONE",
                     "user": {"login": "github-actions[bot]", "type": "Bot"}}], search=search)
@@ -813,3 +819,236 @@ def test_study_review_values():
     assert Study("s", states={"NA"}).review == "not yet reviewed"
     assert Study("s", states={"Reviewed", "Incorrect"}).review == "marked incorrect"
     assert Study("s", states={"Reviewed", "NA"}).review == "reviewed"  # one page's state; mixed would be an export glitch
+
+
+# --- Paper details and /triage (curation.yml merged in) ---------------------
+
+from render import HEADING, NOT_IN_CROSSREF, details_comment  # noqa: E402
+from retrieve import crossref_details  # noqa: E402
+
+
+def test_crossref_details():
+    cr = {"author": [{"given": "Michael", "family": "Zimmermann"}, {"family": "B"}],
+          "container-title": ["Nature"], "issued": {"date-parts": [[2019, 6, 3]]}}
+    assert crossref_details(cr) == ("Michael Zimmermann", 2, "Nature", "2019")
+    # #2233: preprints have no journal; consortia only a name; family only
+    assert crossref_details({"author": [{"name": "The HMP Consortium"}], "container-title": [],
+                             "issued": {"date-parts": [[None]]}}) == ("The HMP Consortium", 1, "", "")
+    assert crossref_details({"author": [{"family": "Smith"}]}) == ("Smith", 1, "", "")
+    assert crossref_details({}) == ("", 0, "", "")
+
+
+def _fetch_with(routes):
+    from retrieve import fetch_paper
+
+    def handler(request):
+        for key, resp in routes.items():
+            if key in str(request.url):
+                return resp
+        return httpx.Response(404)
+    return fetch_paper("10.1/x", http=httpx.Client(transport=httpx.MockTransport(handler)))
+
+
+def test_fetch_reads_crossref_and_pubmed(monkeypatch):
+    monkeypatch.setattr("retrieve.time.sleep", lambda s: None)
+    p = _fetch_with({
+        "europepmc": httpx.Response(200, json={"resultList": {"result": []}}),
+        "api.crossref.org": httpx.Response(200, json={"message": {
+            "title": ["A <i>title</i>"], "author": [{"given": "A", "family": "B"}],
+            "container-title": ["J"], "issued": {"date-parts": [[2020]]}}}),
+        "esearch": httpx.Response(200, json={"esearchresult": {"idlist": ["12345678"]}}),
+    })
+    assert (p.title, p.first_author, p.journal, p.year, p.pmid, p.in_crossref) == \
+        ("A title", "A B", "J", "2020", "12345678", True)
+
+
+def test_fetch_doi_not_in_crossref(monkeypatch):
+    monkeypatch.setattr("retrieve.time.sleep", lambda s: None)
+    p = _fetch_with({"europepmc": httpx.Response(200, json={"resultList": {"result": []}}),
+                     "esearch": httpx.Response(200, json={"esearchresult": {"idlist": ["1", "2"]}})})
+    assert p.in_crossref is False and p.pmid == ""  # two hits: no PMID
+    p = _fetch_with({"europepmc": httpx.Response(200, json={"resultList": {"result": []}}),
+                     "api.crossref.org": httpx.Response(503)})
+    assert p.in_crossref is None and "Crossref lookup failed" in p.notes
+
+
+def _paper(**kw):
+    d = dict(doi="10.1089/chi.2015.0194", pmid="27007700", title="Gut <b>microbes</b> @someone",
+             first_author="Ann Lee", n_authors=3, journal="Child*Obes", year="2016", in_crossref=True)
+    d.update(kw)
+    return Paper(**d)
+
+
+def test_header_in_triage_comment():
+    body = comment(_paper(source="jats"), _answer(), "m", ["Metabolic"])
+    head = body[: body.index("**Host:**")]
+    assert body.count("### ") == 1 and head.startswith(MARKER) and HEADING in head
+    assert "Thanks" not in body
+    assert "**Gut microbes @​someone**" in head
+    assert "Ann Lee et al. · *ChildObes* · 2016" in head
+    assert "DOI: `10.1089/chi.2015.0194` · PMID: 27007700" in head
+    assert NOT_IN_CROSSREF not in body and "`/triage`" in body
+    # what the search for other issues about the paper reads
+    assert triage._mentions(body, "10.1089/chi.2015.0194", "") and triage._mentions(body, "", "27007700")
+
+
+def test_details_comment():
+    body = details_comment(_paper(title="", first_author="", n_authors=0, journal="", year="",
+                                  pmid="", in_crossref=False), "the automated triage failed")
+    assert body.startswith(MARKER) and triage_source(body) == ("none", "")
+    assert "Title not found" in body and NOT_IN_CROSSREF in body and "PMID" not in body
+    assert "**Triage not done:** the automated triage failed." in body and "**Links:**" in body
+    assert "Ann Lee" not in body and " et al." not in body
+
+
+def test_rerun_re():
+    assert triage.RERUN_RE.search("/triage")
+    assert triage.RERUN_RE.search("Thanks!\n  /triage please")
+    assert not triage.RERUN_RE.search("see /triage")
+    assert not triage.RERUN_RE.search("/triaged")
+    assert not triage.RERUN_RE.search("@triage")
+
+
+def test_issue_title():
+    assert triage.issue_title(" A\n title ") == "[Study]: A title"
+    assert len(triage.issue_title("x" * 400)) == 256
+
+
+def _rerun(monkeypatch, comments, permission="write", fail=False, body=MARKER + "\nnew", title="T"):
+    fake = _Issue(comments, permission=permission)
+    monkeypatch.setattr(triage, "gh", fake.client)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(triage, "load_export", lambda: None)
+    monkeypatch.setattr(triage, "fetch_paper", lambda doi, http=None, allow_pdf=True: _paper(title=title))
+    calls = []
+
+    def fake_triage_doi(doi, model, attachment=None, require_attachment=False, export=None, form_pmid=""):
+        calls.append((attachment, require_attachment))
+        if fail:
+            raise RuntimeError("model stopped")
+        return _paper(title=title), {}, {}, body
+
+    monkeypatch.setattr(triage, "triage_doi", fake_triage_doi)
+    code = triage.main(["--issue", "2222", "--post", "--comment", "10"])
+    return code, fake.writes, calls
+
+
+def test_rerun_by_writer(monkeypatch):
+    comments = [_c(1, MARKER + "\n<!-- source: jats -->", login=BOT, type_="Bot", assoc="NONE"),
+                _c(5, f"pdf {PDF_URL}"), _c(10, "/triage")]
+    code, writes, calls = _rerun(monkeypatch, comments)
+    assert code == 0 and calls == [({"id": "35855680", "url": PDF_URL, "comment_id": 5}, False)]
+    # the triage is replaced; the title is left alone on a rerun
+    assert [w[:2] for w in writes] == [("PATCH", "/repos/waldronlab/BugSigDBcuration/issues/comments/1")]
+
+
+@pytest.mark.parametrize("permission", ["read", "triage", None])
+def test_rerun_needs_write_access(monkeypatch, permission):
+    code, writes, calls = _rerun(monkeypatch, [_c(10, "/triage")], permission=permission)
+    assert code == 0 and writes == [] and calls == []
+
+
+def test_first_comment_sets_issue_title(monkeypatch):
+    code, writes, calls = _rerun(monkeypatch, [_c(10, "/triage")], title="Gut  microbes")
+    assert [w[:2] for w in writes] == [
+        ("POST", "/repos/waldronlab/BugSigDBcuration/issues/2222/comments"),
+        ("PATCH", "/repos/waldronlab/BugSigDBcuration/issues/2222")]
+    assert json.loads(writes[1][2]) == {"title": "[Study]: Gut microbes"}
+
+
+def test_failed_triage_still_gives_details(monkeypatch, capsys):
+    code, writes, calls = _rerun(monkeypatch, [_c(10, "/triage")], fail=True)
+    assert code == 1 and "Triage failed: RuntimeError" in capsys.readouterr().out
+    posted = json.loads(writes[0][2])["body"]
+    assert "<!-- source: none -->" in posted and "Triage not done:** the automated triage failed" in posted
+
+
+def test_failed_triage_keeps_existing_triage(monkeypatch):
+    comments = [_c(1, MARKER + "\n<!-- source: jats -->", login=BOT, type_="Bot", assoc="NONE"),
+                _c(10, "/triage")]
+    code, writes, calls = _rerun(monkeypatch, comments, fail=True)
+    assert code == 1 and writes == []
+
+
+def test_no_abstract_gives_details(monkeypatch):
+    code, writes, calls = _rerun(monkeypatch, [_c(10, "/triage")], body=None)
+    assert code == 0
+    assert "Triage not done:** no title or abstract was found" in json.loads(writes[0][2])["body"]
+
+
+def test_pdf_after_details_only_comment_redoes_triage(monkeypatch):
+    comments = [_c(1, MARKER + "\n<!-- source: none -->", login=BOT, type_="Bot", assoc="NONE"),
+                _c(10, f"pdf {PDF_URL}")]
+    writes, calls = _run_main(monkeypatch, comments, 10)
+    assert calls[0]["id"] == "35855680"
+    assert [w[:2] for w in writes] == [("PATCH", "/repos/waldronlab/BugSigDBcuration/issues/comments/1")]
+
+
+def test_cap_gives_details_once(monkeypatch):
+    fake = _Issue([])
+    monkeypatch.setattr(triage, "gh", fake.client)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("MAX_RUNS_PER_DAY", "5")
+    monkeypatch.setattr(triage, "runs_last_day", lambda api, repo, stop_at=None: 5)
+    monkeypatch.setattr(triage, "fetch_paper", lambda doi, http=None, allow_pdf=True: _paper())
+    monkeypatch.setattr(triage, "triage_doi", lambda *a, **k: pytest.fail("no triage at the cap"))
+    assert triage.main(["--issue", "2222", "--post"]) == 0
+    assert "daily limit" in json.loads(fake.writes[0][2])["body"]
+
+
+def test_links_sit_with_the_identifiers():
+    body = comment(_paper(source="jats"), _answer(), "m", ["Metabolic"])
+    assert body.count("**Links:**") == 1
+    assert body.index("PMID: 27007700") < body.index("**Links:**") < body.index("**Host:**")
+    dup = add_duplicates(body, [{"number": 5, "state": "open"}])
+    assert dup.index("#5 (open)") < dup.index("**Host:**")
+
+
+def test_byline_cannot_make_a_heading():
+    body = details_comment(_paper(first_author="===", n_authors=1, journal="", year=""), "x")
+    assert "\n\\===\n" in body
+
+
+def test_written_title_is_kept(monkeypatch):
+    fake = _Issue([_c(10, "/triage")], title="[Study]: My own title")
+    monkeypatch.setattr(triage, "gh", fake.client)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(triage, "load_export", lambda: None)
+    monkeypatch.setattr(triage, "triage_doi", lambda doi, model, **kw: (_paper(), {}, {}, MARKER))
+    assert triage.main(["--issue", "2222", "--post", "--comment", "10"]) == 0
+    assert [w[0] for w in fake.writes] == ["POST"]
+
+
+def test_triage_without_write_access_still_reads_pdf(monkeypatch):
+    comments = [_c(1, MARKER + "\n<!-- source: abstract -->", login=BOT, type_="Bot", assoc="NONE"),
+                _c(10, f"/triage\n{PDF_URL}")]
+    code, writes, calls = _rerun(monkeypatch, comments, permission="read")
+    assert code == 0 and calls[0][1] is True  # the PDF path, not a rerun
+
+
+def test_rerun_skips_daily_cap(monkeypatch):
+    monkeypatch.setattr(triage, "runs_last_day", lambda *a, **k: pytest.fail("cap checked"))
+    fake = _Issue([_c(10, "/triage")])
+    monkeypatch.setattr(triage, "gh", fake.client)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("MAX_RUNS_PER_DAY", "5")
+    monkeypatch.setattr(triage, "load_export", lambda: None)
+    monkeypatch.setattr(triage, "triage_doi", lambda doi, model, **kw: (_paper(), {}, {}, MARKER))
+    assert triage.main(["--issue", "2222", "--post", "--comment", "10"]) == 0
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    assert triage.main(["--issue", "2222", "--post"]) == 0
+
+
+def test_details_failure_after_triage_failure(monkeypatch, capsys):
+    fake = _Issue([])
+    monkeypatch.setattr(triage, "gh", fake.client)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(triage, "load_export", lambda: None)
+
+    def boom(*a, **k):
+        raise httpx.ConnectError("down")
+    monkeypatch.setattr(triage, "triage_doi", boom)
+    monkeypatch.setattr(triage, "fetch_paper", boom)
+    assert triage.main(["--issue", "2222", "--post"]) == 1
+    assert "Could not post the paper's details either" in capsys.readouterr().out
+    assert fake.writes == []

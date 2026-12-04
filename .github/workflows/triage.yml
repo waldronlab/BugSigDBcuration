@@ -1,8 +1,11 @@
 name: Automated triage of papers to curate
 
-# Reads the paper of a new `paper to curate` issue and posts a triage comment.
-# A member's comment attaching a PDF redoes it when the full text was missing.
-# See issue #2220 and .github/scripts/triage/.
+# Reads the paper of a new `paper to curate` issue and posts one comment with
+# the paper's details (title, author, journal, year, DOI, PMID; this replaced
+# curation.yml) and a triage. A member's comment attaching a PDF redoes it when
+# the full text was missing; a comment line starting with /triage, by someone
+# with write access, redoes it in any case. See issue #2220 and
+# .github/scripts/triage/.
 
 on:
   issues:
@@ -23,8 +26,9 @@ jobs:
   triage:
     # Runs on: a manual rerun; a new issue labelled `paper to curate` (by the
     # form); a new comment on such an issue, by an owner, member or
-    # collaborator, linking a file that looks like a PDF. The script decides
-    # whether that PDF is new and needed, and otherwise ends silently.
+    # collaborator, that says /triage or links a file that looks like a PDF.
+    # The script checks that a /triage comes from someone with write access,
+    # and whether a PDF is new and needed, and otherwise ends silently.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'issues' &&
@@ -35,8 +39,9 @@ jobs:
        contains(github.event.issue.labels.*.name, 'paper to curate') &&
        github.event.comment.user.type != 'Bot' &&
        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
-       contains(github.event.comment.body, '/files/') &&
-       contains(github.event.comment.body, '.pdf'))
+       (contains(github.event.comment.body, '/triage') ||
+        (contains(github.event.comment.body, '/files/') &&
+         contains(github.event.comment.body, '.pdf'))))
     runs-on: ubuntu-latest
     # At job level, so comments skipped by the `if` above never queue here
     # and cancel a pending triage of the same issue.
@@ -71,7 +76,7 @@ jobs:
           COMMENT_ID: ${{ github.event.comment.id }}
           TRIAGE_MODEL: ${{ vars.TRIAGE_MODEL }}
           UNPAYWALL_EMAIL: ${{ secrets.UNPAYWALL_EMAIL }}  # a secret, so it is masked in public logs
-          MAX_RUNS_PER_DAY: ${{ vars.TRIAGE_MAX_RUNS_PER_DAY || '50' }}
+          MAX_RUNS_PER_DAY: ${{ vars.TRIAGE_MAX_RUNS_PER_DAY || '100' }}
         run: >-
           python -I .github/scripts/triage/triage.py --issue "$ISSUE_NUMBER" --post
           ${COMMENT_ID:+--comment "$COMMENT_ID"}

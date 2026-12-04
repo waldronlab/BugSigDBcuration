@@ -6,8 +6,9 @@ Usage:
   triage.py --issue 123 --post            post or update the comment
   triage.py --doi 10.xxxx/yyyy --no-llm   only show what retrieval found
   triage.py --issue 123 --comment 456 --post
-        redo the triage from a PDF attached in comment 456, if it is new;
-        otherwise end without commenting
+        comment 456 starts a line with /triage, by someone with write
+        access: redo the triage. Otherwise redo it from a PDF attached in
+        comment 456, if it is new; otherwise end without commenting
 
 Environment: ANTHROPIC_API_KEY, TRIAGE_MODEL, GITHUB_TOKEN (for --issue),
 GITHUB_REPOSITORY, MAX_RUNS_PER_DAY (cap, checked only with --post in Actions).
@@ -33,7 +34,8 @@ sys.path.insert(0, str(HERE))
 
 from bugsigdb import load_export  # noqa: E402
 from render import (  # noqa: E402
-    MARKER, add_duplicates, comment, curated_comment, parse_doi, parse_form_pmid, triage_source)
+    MARKER, add_duplicates, comment, curated_comment, details_comment, parse_doi, parse_form_pmid,
+    triage_source)
 from retrieve import Paper, client, download_pdf, fetch_paper  # noqa: E402
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
@@ -53,6 +55,14 @@ ATTACHMENT_RE = re.compile(
     r"([^\s/?#()\[\]<>\"']+\.pdf)(?=[\s)\]>\"']|$)",
     re.I,
 )
+# A comment line starting with /triage asks for a rerun (not @triage: that
+# is someone's GitHub account)
+RERUN_RE = re.compile(r"^[ \t]*/triage\b", re.M)
+WRITE_PERMISSIONS = {"admin", "write"}  # "maintain" is reported as "write"
+ISSUE_TITLE_PREFIX = "[Study]: "
+# The forms' default titles; only these are replaced by the paper's title, so
+# a title someone wrote, or an old issue's, stays
+DEFAULT_TITLES = {"[Study]:", "[Study]: New Curation"}
 # Attached supplementary files are not the article
 SUPPLEMENT_RE = re.compile(r"supp|suppl|^si[_-]|[_-]si[_.-]|appendix|esm", re.I)
 
@@ -382,7 +392,8 @@ def _search(api: httpx.Client, q: str) -> list[dict]:
 
 def same_paper_issues(api: httpx.Client, repo: str, number: int, doi: str, pmid: str) -> list[dict]:
     """Other `paper to curate` issues about this paper: their body or a
-    comment gives this DOI or PMID (curation.yml's comment gives both).
+    comment gives this DOI or PMID (the triage comment, and before it
+    curation.yml's, give both).
     [{"number", "state"}], oldest first. Issues opened in the last minute or
     so may not be found yet. Only this issue is labelled, not the others."""
     pmid = pmid if re.fullmatch(r"\d{8}", pmid or "") else ""  # PMIDs are 8 digits; others would match anything
@@ -401,6 +412,28 @@ def same_paper_issues(api: httpx.Client, repo: str, number: int, doi: str, pmid:
         if ok:
             found.append({"number": it["number"], "state": it["state"]})
     return sorted(found, key=lambda o: o["number"])
+
+
+def can_write(api: httpx.Client, repo: str, login: str) -> bool:
+    r = api.get(f"/repos/{repo}/collaborators/{login}/permission")
+    if r.status_code == 404:
+        return False
+    r.raise_for_status()
+    return r.json().get("permission") in WRITE_PERMISSIONS
+
+
+def issue_title(title: str) -> str:
+    """The issue title curation.yml used to set: "[Study]: <paper title>"."""
+    t = re.sub(r"\s+", " ", title or "").strip()
+    limit = 256 - len(ISSUE_TITLE_PREFIX)  # GitHub's limit
+    return ISSUE_TITLE_PREFIX + (t if len(t) <= limit else t[: limit - 1].rstrip() + "…")
+
+
+def set_title(api: httpx.Client, repo: str, number: int, current: str, title: str) -> None:
+    new = issue_title(title)
+    if title and current.strip() in DEFAULT_TITLES and new != current:
+        r = api.patch(f"/repos/{repo}/issues/{number}", json={"title": new})
+        r.raise_for_status()
 
 
 def add_label(api: httpx.Client, repo: str, number: int, label: str) -> None:
@@ -439,6 +472,7 @@ def main(argv=None) -> int:
 
     api = gh()
     doi = args.doi
+    issue: dict = {}
     form_pmid = ""
     if args.issue:
         r = api.get(f"/repos/{args.repo}/issues/{args.issue}")
@@ -461,11 +495,20 @@ def main(argv=None) -> int:
     if args.comment and not args.issue:
         ap.error("--comment needs --issue")
 
-    attachment, comments = None, None
+    attachment, comments, existing, rerun = None, None, None, False
     if args.issue:
         comments = list_comments(api, args.repo, args.issue)
+        existing = find_triage(comments)
         pdfs = attached_pdfs(comments)
         if args.comment:
+            new = next((c for c in comments if c.get("id") == args.comment), None)
+            if new and RERUN_RE.search(new.get("body") or ""):
+                login = (new.get("user") or {}).get("login", "")
+                if (new.get("user") or {}).get("type") != "Bot" and can_write(api, args.repo, login):
+                    rerun = True
+                else:  # may still attach a PDF, below
+                    print(f"/triage from {login}, who has no write access; not rerunning.")
+        if args.comment and not rerun:
             # Triggered by a new comment: go on only for a new attached PDF
             # that the triage has not already got the full text for.
             new = [a for a in pdfs if a["comment_id"] == args.comment]
@@ -473,7 +516,6 @@ def main(argv=None) -> int:
                 print(f"Comment {args.comment} attaches no PDF from a member; nothing to do.")
                 return 0
             attachment = new[-1]
-            existing = find_triage(comments)
             if existing:
                 source, used = triage_source(existing.get("body") or "")
                 if source == "bugsigdb":
@@ -482,18 +524,60 @@ def main(argv=None) -> int:
                 if used == attachment["id"]:
                     print(f"Attachment {used} was already used; nothing to do.")
                     return 0
-                if source not in ("abstract", "attachment"):
+                if source not in ("abstract", "attachment", "none"):
                     print("The triage already has the paper's full text; nothing to do.")
                     return 0
         elif pdfs:
             attachment = pdfs[-1]
+    # A comment that only attaches a PDF changes the triage only if it reads that PDF
+    pdf_only = bool(args.comment) and not rerun
 
-    if args.post and os.environ.get("GITHUB_ACTIONS") == "true":
+    def publish(body: str, paper: Paper) -> None:
+        """Note other issues about the paper, then post or print."""
+        others = []
+        if args.issue:
+            try:
+                others = same_paper_issues(api, args.repo, args.issue, doi, paper.pmid)
+            except httpx.HTTPError as e:
+                print(f"::warning::Search for other issues about this paper failed: {e}")
+            body = add_duplicates(body, others)
+        print(json.dumps({"source": paper.source, "notes": paper.notes,
+                          "same_paper": [o["number"] for o in others]}), file=sys.stderr)
+        if not args.post:
+            print(body)
+            return
+        print(upsert_comment(api, args.repo, args.issue, body, comments))
+        if existing is None:  # first comment: title the issue, as curation.yml did
+            try:
+                set_title(api, args.repo, args.issue, issue.get("title") or "", paper.title)
+            except httpx.HTTPError as e:
+                print(f"::warning::Could not set the issue title: {e}")
+        if others:
+            try:
+                add_label(api, args.repo, args.issue, DUPLICATE_LABEL)
+            except httpx.HTTPError as e:
+                print(f"::warning::Could not add the '{DUPLICATE_LABEL}' label: {e}")
+
+    def details_only(reason: str, paper: Paper | None = None) -> None:
+        """The paper's details without a triage; never replaces a triage."""
+        if existing and triage_source(existing.get("body") or "")[0] != "none":
+            print("Keeping the existing triage comment.")
+            return
+        if paper is None:
+            paper = fetch_paper(doi, allow_pdf=False)
+            paper.pmid = paper.pmid or form_pmid
+        publish(details_comment(paper, reason), paper)
+
+    # The cap is for automatic runs; people with write access asked for the others
+    manual = rerun or os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    if args.post and os.environ.get("GITHUB_ACTIONS") == "true" and not manual:
         cap = int(os.environ.get("MAX_RUNS_PER_DAY") or 0)
         if cap:
             n = runs_last_day(api, args.repo, stop_at=cap)
             if n >= cap:
                 print(f"Daily cap reached ({n} runs in 24 h, cap {cap}); not triaging.")
+                if not pdf_only and existing is None:
+                    details_only("the daily limit of automated triages was reached")
                 return 0
 
     if args.no_llm:
@@ -510,35 +594,32 @@ def main(argv=None) -> int:
     except Exception as e:  # triage without it rather than not at all
         print(f"::warning::BugSigDB export not available ({type(e).__name__}: {e}); triaging without it.")
         export = None
-    paper, answer, usage, body = triage_doi(
-        doi, args.model, attachment=attachment, require_attachment=bool(args.comment), export=export,
-        form_pmid=form_pmid)
-    if args.comment and body is None:
+    try:
+        paper, answer, usage, body = triage_doi(
+            doi, args.model, attachment=attachment, require_attachment=pdf_only, export=export,
+            form_pmid=form_pmid)
+    except Exception as e:
+        if pdf_only:
+            raise
+        # Still give the paper's details, which do not need the model
+        print(f"::error::Triage failed: {type(e).__name__}: {e}")
+        try:
+            details_only("the automated triage failed")
+        except Exception as e2:
+            print(f"::warning::Could not post the paper's details either: {type(e2).__name__}: {e2}")
+        return 1
+    if pdf_only and body is None:
         print("The attached PDF was not used (already curated, full text found, or the PDF "
               "could not be read):",
               "; ".join(paper.notes) or "no notes", "- leaving the triage as it is.")
         return 0
+    if usage:
+        print(json.dumps({"usage": usage}), file=sys.stderr)
     if body is None:
         print(f"No title or abstract found for {doi}; not triaging.")
+        details_only("no title or abstract was found for this DOI", paper)
         return 0
-    others = []
-    if args.issue:
-        try:
-            others = same_paper_issues(api, args.repo, args.issue, doi, paper.pmid)
-        except httpx.HTTPError as e:
-            print(f"::warning::Search for other issues about this paper failed: {e}")
-        body = add_duplicates(body, others)
-    print(json.dumps({"source": paper.source, "notes": paper.notes, "usage": usage,
-                      "same_paper": [o["number"] for o in others]}), file=sys.stderr)
-    if args.post:
-        print(upsert_comment(api, args.repo, args.issue, body, comments))
-        if others:
-            try:
-                add_label(api, args.repo, args.issue, DUPLICATE_LABEL)
-            except httpx.HTTPError as e:
-                print(f"::warning::Could not add the '{DUPLICATE_LABEL}' label: {e}")
-    else:
-        print(body)
+    publish(body, paper)
     return 0
 
 
