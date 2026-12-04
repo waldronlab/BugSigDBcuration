@@ -281,3 +281,215 @@ def test_truncated_answer_raises():
     c = FakeClient([_resp('{"host": "hu', stop="max_tokens")])
     with pytest.raises(RuntimeError, match="max_tokens"):
         triage.ask_model(Paper(doi="10.1/x", title="T"), "m", c)
+
+
+# --- PDFs attached to the issue ---------------------------------------------
+
+from render import triage_source  # noqa: E402
+
+PDF_URL = "https://github.com/user-attachments/files/35855680/chi.2015.0194.pdf"
+
+
+def _c(id_, body, assoc="MEMBER", login="curator", type_="User"):
+    return {"id": id_, "body": body, "author_association": assoc,
+            "user": {"login": login, "type": type_}}
+
+
+def test_attached_pdfs_trusted_only():
+    comments = [
+        _c(1, f"Here is the pdf: [x.pdf]({PDF_URL})"),
+        _c(2, "https://github.com/user-attachments/files/9/evil.pdf", assoc="NONE"),
+        _c(3, "https://github.com/user-attachments/files/8/a.pdf", login="x[bot]", type_="Bot"),
+        _c(4, "old style https://github.com/waldronlab/BugSigDBcuration/files/77/p.PDF and "
+              "https://github.com/user-attachments/files/78/second.pdf", assoc="COLLABORATOR"),
+        _c(5, "https://github.com/user-attachments/files/79/table.xlsx"),
+    ]
+    got = triage.attached_pdfs(comments)
+    assert [(a["id"], a["comment_id"]) for a in got] == [("35855680", 1), ("77", 4)]
+    assert got[0]["url"] == PDF_URL
+
+
+def test_triage_source():
+    assert triage_source(MARKER + "\n<!-- source: attachment 123 -->\n") == ("attachment", "123")
+    assert triage_source(MARKER + "\n<!-- source: jats -->\n") == ("jats", "")
+    # comments from before the source line
+    assert triage_source(MARKER + "\n(title and abstract only; the full text could not be read)") == ("abstract", "")
+    assert triage_source(MARKER + "\n(full text from PubMed Central)") == ("full text", "")
+
+
+def test_comment_records_attachment():
+    p = Paper(doi="10.1/x", source="pdf", attachment_id="35855680")
+    body = comment(p, _answer(), "m", ["Metabolic"])
+    assert "<!-- source: attachment 35855680 -->" in body
+    assert "full text from a PDF attached to this issue" in body
+    assert triage_source(body) == ("attachment", "35855680")
+
+
+class _Issue:
+    """Fake GitHub API for main(): one issue, its comments, and writes."""
+
+    def __init__(self, comments):
+        self.comments = comments
+        self.writes = []
+
+    def client(self):
+        def handler(request):
+            path = request.url.path
+            if request.method == "GET" and path.endswith("/comments"):
+                return httpx.Response(200, json=self.comments)
+            if request.method == "GET":
+                return httpx.Response(200, json={
+                    "labels": [{"name": "paper to curate"}], "user": {"type": "User"},
+                    "body": DOI_FORM.format("10.1089/chi.2015.0194")})
+            self.writes.append((request.method, path))
+            return httpx.Response(200, json={"html_url": "u"})
+        return httpx.Client(base_url="https://api.github.com", transport=httpx.MockTransport(handler))
+
+
+def _run_main(monkeypatch, comments, comment_id, paper=None):
+    fake = _Issue(comments)
+    monkeypatch.setattr(triage, "gh", fake.client)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    calls = []
+
+    def fake_triage_doi(doi, model, attachment=None, require_attachment=False):
+        calls.append(attachment)
+        p = paper or Paper(doi=doi, source="pdf", attachment_id=attachment["id"] if attachment else "")
+        if require_attachment and not p.attachment_id:
+            return p, None, None, None
+        return p, {}, {}, MARKER + "\nnew"
+
+    monkeypatch.setattr(triage, "triage_doi", fake_triage_doi)
+    assert triage.main(["--issue", "2222", "--post", "--comment", str(comment_id)]) == 0
+    return fake.writes, calls
+
+
+BOT = "github-actions[bot]"
+
+
+def test_comment_without_pdf_ends_silently(monkeypatch):
+    comments = [_c(10, "Thanks, I will review this")]
+    writes, calls = _run_main(monkeypatch, comments, 10)
+    assert writes == [] and calls == []
+
+
+def test_same_attachment_ends_silently(monkeypatch):
+    comments = [
+        _c(1, MARKER + "\n<!-- source: attachment 35855680 -->", login=BOT, type_="Bot", assoc="NONE"),
+        _c(10, f"again {PDF_URL}"),
+    ]
+    writes, calls = _run_main(monkeypatch, comments, 10)
+    assert writes == [] and calls == []
+
+
+def test_full_text_triage_ends_silently(monkeypatch):
+    comments = [
+        _c(1, MARKER + "\n<!-- source: jats -->", login=BOT, type_="Bot", assoc="NONE"),
+        _c(10, f"pdf {PDF_URL}"),
+    ]
+    writes, calls = _run_main(monkeypatch, comments, 10)
+    assert writes == [] and calls == []
+
+
+def test_new_pdf_redoes_abstract_triage(monkeypatch):
+    comments = [
+        _c(1, MARKER + "\n(title and abstract only; the full text could not be read)",
+           login=BOT, type_="Bot", assoc="NONE"),
+        _c(10, f"pdf {PDF_URL}"),
+    ]
+    writes, calls = _run_main(monkeypatch, comments, 10)
+    assert calls[0]["id"] == "35855680"
+    assert writes == [("PATCH", "/repos/waldronlab/BugSigDBcuration/issues/comments/1")]
+
+
+def test_unreadable_pdf_ends_silently(monkeypatch):
+    comments = [
+        _c(1, MARKER + "\n<!-- source: abstract -->", login=BOT, type_="Bot", assoc="NONE"),
+        _c(10, f"pdf {PDF_URL}"),
+    ]
+    writes, calls = _run_main(monkeypatch, comments, 10, paper=Paper(doi="10.1/x", source="abstract"))
+    assert len(calls) == 1 and writes == []
+
+
+def test_use_attachment_only_without_full_text(monkeypatch):
+    monkeypatch.setattr(triage, "download_pdf", lambda http, url: b"%PDF-1.4")
+    att = {"id": "5", "url": PDF_URL}
+    p = Paper(doi="10.1/x", source="jats", text="t")
+    assert not triage.use_attachment(p, att, http=object())
+    p = Paper(doi="10.1/x", source="abstract")
+    assert triage.use_attachment(p, att, http=object())
+    assert p.source == "pdf" and p.attachment_id == "5"
+
+
+def test_attachment_url_must_be_a_plain_github_file():
+    bad = [
+        "https://github.com/user-attachments/files/1/../../../evil/repo/raw/main/x.pdf",
+        "https://github.com/user-attachments/files/1/x.pdf?y.pdf",
+        "https://github.com.evil.com/user-attachments/files/1/x.pdf",
+        "https://github.com/user-attachments/files/1/x.pdf.zip",
+        "https://github.com/someone/else/files/1/x.pdf",
+    ]
+    for url in bad:
+        assert triage.attached_pdfs([_c(1, url)]) == [], url
+    assert triage.attached_pdfs([_c(1, f"({PDF_URL})")])[0]["url"] == PDF_URL
+
+
+def test_supplements_are_skipped():
+    body = ("https://github.com/user-attachments/files/1/Supplementary_Table_S1.pdf "
+            "https://github.com/user-attachments/files/2/article.pdf")
+    got = triage.attached_pdfs([_c(1, body), _c(2, "https://github.com/user-attachments/files/3/12345_ESM.pdf")])
+    assert [a["id"] for a in got] == ["2"]
+
+
+def test_newest_trusted_pdf_used_on_dispatch(monkeypatch):
+    comments = [_c(1, "https://github.com/user-attachments/files/1/a.pdf"),
+                _c(2, "https://github.com/user-attachments/files/2/b.pdf"),
+                _c(3, "https://github.com/user-attachments/files/3/c.pdf", assoc="NONE")]
+    fake = _Issue(comments)
+    monkeypatch.setattr(triage, "gh", fake.client)
+    seen = []
+    monkeypatch.setattr(triage, "triage_doi", lambda doi, model, attachment=None, require_attachment=False:
+                        (seen.append((attachment["id"], require_attachment)),
+                         Paper(doi=doi), {}, {}, MARKER)[1:])
+    assert triage.main(["--issue", "1", "--post"]) == 0
+    assert seen == [("2", False)]
+    assert fake.writes == [("POST", "/repos/waldronlab/BugSigDBcuration/issues/1/comments")]
+
+
+def test_comment_run_ignores_own_full_text(monkeypatch):
+    """No triage yet, paper has full text: the comment run must not post."""
+    monkeypatch.setattr(triage, "fetch_paper", lambda doi, http=None: Paper(doi=doi, source="jats", text="t"))
+    called = []
+    monkeypatch.setattr(triage, "ask_model", lambda *a, **k: called.append(1))
+    paper, answer, usage, body = triage.triage_doi(
+        "10.1/x", "m", attachment={"id": "5", "url": PDF_URL}, require_attachment=True)
+    assert body is None and called == []
+
+
+def test_comment_run_rejected_pdf_posts_nothing(monkeypatch):
+    monkeypatch.setattr(triage, "fetch_paper", lambda doi, http=None: Paper(doi=doi, source="abstract", title="T"))
+    monkeypatch.setattr(triage, "download_pdf", lambda http, url: b"%PDF-1.4")
+    bad = anthropic.BadRequestError(
+        "too many pages", response=httpx.Response(400, request=httpx.Request("POST", "https://x")), body=None)
+    c = FakeClient([bad])
+    paper, answer, usage, body = triage.triage_doi(
+        "10.1/x", "m", anthropic_client=c, http=object(),
+        attachment={"id": "5", "url": PDF_URL}, require_attachment=True)
+    assert body is None and len(c.sent) == 1
+    assert "rejected" in paper.notes[-1]
+
+
+def test_download_failure_is_noted(monkeypatch):
+    monkeypatch.setattr(triage, "download_pdf", lambda http, url: None)
+    p = Paper(doi="10.1/x", source="abstract")
+    assert not triage.use_attachment(p, {"id": "5", "url": PDF_URL}, http=object())
+    assert p.source == "abstract" and "could not be downloaded" in p.notes[-1]
+
+
+def test_new_pdf_replaces_earlier_attachment(monkeypatch):
+    comments = [
+        _c(1, MARKER + "\n<!-- source: attachment 111 -->", login=BOT, type_="Bot", assoc="NONE"),
+        _c(10, f"better copy {PDF_URL}"),
+    ]
+    writes, calls = _run_main(monkeypatch, comments, 10)
+    assert calls[0]["id"] == "35855680" and writes[0][0] == "PATCH"

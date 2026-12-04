@@ -9,6 +9,20 @@ MARKER = "<!-- bugsigdb-triage v1 -->"
 DOI_HEADING = "### The Digital Object Identifier (DOI)"
 DOI_RE = re.compile(r'^10\.\d{4,9}/[^\s"]+$')
 
+SOURCE_RE = re.compile(r"^<!-- source: (jats|pdf|abstract|attachment (\d+)) -->$", re.M)
+
+
+def triage_source(body: str) -> tuple[str, str]:
+    """(source, attachment id) recorded in an earlier triage comment.
+    Comments made before the source line existed are read from their text."""
+    m = SOURCE_RE.search(body or "")
+    if m:
+        return ("attachment", m.group(2)) if m.group(2) else (m.group(1), "")
+    for source, label in SOURCE_LABEL.items():
+        if f"({label})" in (body or ""):
+            return ("abstract" if source == "abstract" else "full text"), ""
+    return "unknown", ""
+
 
 # --- DOI --------------------------------------------------------------------
 
@@ -98,6 +112,7 @@ SOURCE_LABEL = {
     "jats": "full text from PubMed Central",
     "pdf": "full text from an open-access PDF found by Unpaywall",
     "abstract": "title and abstract only; the full text could not be read",
+    "attachment": "full text from a PDF attached to this issue",
 }
 
 
@@ -146,8 +161,10 @@ def comment(paper, answer: dict, model: str, valid_groups: list[str]) -> str:
     host = answer.get("host")
     host = host if host in ("human", "animal", "other") else "unclear"
     groups = list(dict.fromkeys(g for g in answer.get("disease_groups", []) if g in valid_groups))
+    source = "attachment" if paper.attachment_id else paper.source
     lines = [
         MARKER,
+        f"<!-- source: {source}{' ' + paper.attachment_id if paper.attachment_id else ''} -->",
         "### Triage (automated, please check)",
         "",
         f"**Host:** {host}",
@@ -158,7 +175,8 @@ def comment(paper, answer: dict, model: str, valid_groups: list[str]) -> str:
     if paper.source == "abstract":
         lines += [
             f"**What there is to curate** ({SOURCE_LABEL['abstract']})",
-            "- Counts need the full text, so none are given.",
+            "- Counts need the full text, so none are given. A member of this repository "
+            "can attach the paper's PDF in a new comment, and the triage will be redone from it.",
         ]
     else:
         exps = answer.get("experiments") or []
@@ -178,7 +196,7 @@ def comment(paper, answer: dict, model: str, valid_groups: list[str]) -> str:
         if n_exp:
             exp_line += f" ({_direction_summary(exps)})"
         lines += [
-            f"**What there is to curate** ({SOURCE_LABEL[paper.source]})",
+            f"**What there is to curate** ({SOURCE_LABEL[source]})",
             exp_line,
             f"- Results in: {'; '.join(locs[:12]) if locs else 'not found'}",
             f"- Length: about {c['word_count']:,} words; {_n(c['n_figures'], 'figure')}, "
