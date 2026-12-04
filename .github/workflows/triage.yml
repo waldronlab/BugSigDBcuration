@@ -53,6 +53,6 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
           TRIAGE_MODEL: ${{ vars.TRIAGE_MODEL }}
-          UNPAYWALL_EMAIL: ${{ vars.UNPAYWALL_EMAIL }}
+          UNPAYWALL_EMAIL: ${{ secrets.UNPAYWALL_EMAIL }}  # a secret, so it is masked in public logs
           MAX_RUNS_PER_DAY: ${{ vars.TRIAGE_MAX_RUNS_PER_DAY || '50' }}
         run: python -I .github/scripts/triage/triage.py --issue "$ISSUE_NUMBER" --post
