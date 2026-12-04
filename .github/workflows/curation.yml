@@ -8,8 +8,6 @@ jobs:
   curation-comment:
     permissions:
       issues: write
-    env:
-      GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
     container: bioconductor/bioconductor_docker:devel
     runs-on: ubuntu-latest
 
@@ -34,37 +32,56 @@ jobs:
 
       - name: Get DOI
         id: get-doi
+        env:
+          # Through env, not an expression in the script: anyone can open an issue
+          ISSUE_BODY: ${{ github.event.issue.body }}
         run: |
-          encodeQuotes <- function(s) {
-            s <- stringr::str_replace_all(s, "'", "&apos;")
-            s <- stringr::str_replace_all(s, '"', "&quot;")
-            s
-          }
-
           # https://stackoverflow.com/questions/17227294/removing-html-tags-from-a-string-in-r#answer-17227415
           cleanHtml <- function(s) {
             stringr::str_squish(gsub("(<.*?>|\n)", "", s))
           }
 
-          encodeAndClean <- function(s) {
-            cleanHtml(encodeQuotes(s))
+          # The DOI from the form's DOI section, as parse_doi() in
+          # .github/scripts/triage/render.py reads it; NA if absent or not a DOI
+          parseDoi <- function(body) {
+            heading <- "### The Digital Object Identifier (DOI)"
+            body <- gsub("\r\n?", "\n", body)
+            pos <- regexpr(heading, body, fixed = TRUE)
+            if (pos < 0)
+              return(NA_character_)
+            after <- substring(body, pos + nchar(heading))
+            section <- strsplit(after, "\n### ", fixed = TRUE)[[1]][1]
+            # [\\h\\v] so no-break spaces are trimmed too, as in Python
+            ws <- "[\\h\\v]"
+            lines <- trimws(strsplit(section, "\n", fixed = TRUE)[[1]], whitespace = ws)
+            lines <- trimws(gsub("^[<>]+|[<>]+$", "", lines), whitespace = ws)
+            lines <- lines[!is.na(lines) & lines != "" & lines != "_No response_"]
+            if (length(lines) == 0)
+              return(NA_character_)
+            doi <- sub("^(https?://)?(dx\\.)?doi\\.org/", "", lines[1], ignore.case = TRUE)
+            doi <- sub("^doi:\\s*", "", doi, ignore.case = TRUE)
+            doi <- sub("\\.+$", "", trimws(doi, whitespace = ws))
+            if (grepl('^10\\.[0-9]{4,9}/[^[:space:]"]+$', doi)) doi else NA_character_
           }
 
-          doi <- ""
-          comments <- stringr::str_split("${{ github.event.issue.body }}", "\n", simplify = TRUE)
-          for (comment in comments) {
-            doi <- stringr::str_squish(comment) |> stringr::str_extract("[0-9.]+/[A-Za-z0-9.-]+")
-            if (!is.na(doi))
-              break
+          output <- function(name, value) {
+            cat(name, "=", value, "\n", sep = "", file = Sys.getenv("GITHUB_OUTPUT"), append = TRUE)
           }
 
-          crossref <- paste("https://api.crossref.org/works", doi, sep = "/")
+          doi <- parseDoi(Sys.getenv("ISSUE_BODY"))
+          if (is.na(doi)) {
+            message("No valid DOI in the form's DOI section; nothing to do.")
+            quit(status = 0)
+          }
+
+          crossref <- paste("https://api.crossref.org/works",
+                            curl::curl_escape(doi), sep = "/")
           cr <- httr2::request(crossref) |>
             httr2::req_perform() |>
             httr2::resp_body_json(simplifyVector = TRUE)
 
           title <- ifelse("title" %in% names(cr$message),
-            encodeAndClean(cr$message$title),
+            cleanHtml(cr$message$title),
             "")
 
           year <- ifelse("published" %in% names(cr$message),
@@ -72,76 +89,69 @@ jobs:
             "")
 
           journal <- ifelse("container-title" %in% names(cr$message),
-            encodeAndClean(cr$message$`container-title`[[1]]),
+            cleanHtml(cr$message$`container-title`[[1]]),
             "")
 
           author <- ""
           if ('author' %in% names(cr$message)) {
-            author <- paste(encodeAndClean(cr$message$author$given[1]),
-                            encodeAndClean(cr$message$author$family[1]),
+            author <- paste(cleanHtml(cr$message$author$given[1]),
+                            cleanHtml(cr$message$author$family[1]),
                             sep = " ")
           }
 
-          source <- ifelse("resource" %in% names(cr$message),
-                           encodeAndClean(cr$message$resource$primary$URL),
-                           "")
-          
-          eutils <- paste0("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/",
-                           "esearch.fcgi?db=pubmed&term=",
-                           doi, "[DOI]&retmode=json")
-          
-          er <- httr2::request(eutils) |>
+          er <- httr2::request("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi") |>
+            httr2::req_url_query(db = "pubmed", term = paste0(doi, "[DOI]"), retmode = "json") |>
             httr2::req_perform() |>
             httr2::resp_body_json(simplifyVector = TRUE)
-          
+
           pmid <- ifelse(length(er$esearchresult$idlist) != 0,
                          er$esearchresult$idlist,
                          "NA")
 
-          system(paste0("echo DOI='https://doi.org/", doi, "' >> $GITHUB_OUTPUT"))
-          system(paste0("echo AUTHOR='", author, "' >> $GITHUB_OUTPUT"))
-          system(paste0("echo TITLE='", title, "' >> $GITHUB_OUTPUT"))
-          system(paste0("echo JOURNAL='", journal, "' >> $GITHUB_OUTPUT"))
-          system(paste0("echo YEAR=", year, " >> $GITHUB_OUTPUT"))
-          system(paste0("echo PMID=", pmid, " >> $GITHUB_OUTPUT"))
+          # Written to the file directly, not through a shell; cleanHtml()
+          # removed newlines, so no value can start another output
+          output("DOI", paste0("https://doi.org/", doi))
+          output("AUTHOR", author)
+          output("TITLE", title)
+          output("JOURNAL", journal)
+          output("YEAR", year)
+          output("PMID", pmid)
 
           print(paste("DOI:", doi, "PMID:", pmid, "TITLE:", title, "AUTHOR:", author, "JOURNAL:", journal, "YEAR:", year))
         shell: Rscript {0}
 
       - uses: actions/github-script@v7
         if: steps.get-doi.outputs.DOI != ''
+        env:
+          # Crossref metadata, so also through env rather than into the script
+          TITLE: ${{ steps.get-doi.outputs.TITLE }}
+          DOI: ${{ steps.get-doi.outputs.DOI }}
+          PMID: ${{ steps.get-doi.outputs.PMID }}
+          AUTHOR: ${{ steps.get-doi.outputs.AUTHOR }}
+          JOURNAL: ${{ steps.get-doi.outputs.JOURNAL }}
+          YEAR: ${{ steps.get-doi.outputs.YEAR }}
         with:
           script: |
-            github.rest.issues.update({
+            const e = process.env;
+            if (e.TITLE) {
+              await github.rest.issues.update({
+                issue_number: context.issue.number,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: `[Study]: ${e.TITLE}`
+              });
+            }
+            await github.rest.issues.createComment({
               issue_number: context.issue.number,
               owner: context.repo.owner,
               repo: context.repo.repo,
-              title: "[Study]: ${{ steps.get-doi.outputs.TITLE }}"
-            })
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: 
-              `
-              ### Title
-              ${{ steps.get-doi.outputs.TITLE }}
-
-              ### DOI
-              ${{ steps.get-doi.outputs.DOI }}
-
-              ### PMID
-              ${{ steps.get-doi.outputs.PMID }}
-
-              ### Author
-              ${{ steps.get-doi.outputs.AUTHOR }}
-
-              ### Journal
-              ${{ steps.get-doi.outputs.JOURNAL }}
-
-              ### Year
-              ${{ steps.get-doi.outputs.YEAR }}
-
-              👋 Thanks for submitting!
-              `
-            })
+              body: [
+                "### Title", e.TITLE, "",
+                "### DOI", e.DOI, "",
+                "### PMID", e.PMID, "",
+                "### Author", e.AUTHOR, "",
+                "### Journal", e.JOURNAL, "",
+                "### Year", e.YEAR, "",
+                "👋 Thanks for submitting!"
+              ].join("\n")
+            });
