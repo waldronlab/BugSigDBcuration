@@ -64,6 +64,15 @@ jobs:
             if (grepl('^10\\.[0-9]{4,9}/[^[:space:]"]+$', doi)) doi else NA_character_
           }
 
+          # The first element of a Crossref field, or "" when the field is
+          # missing, empty or NA (preprints often have no container-title)
+          first <- function(x) {
+            x <- unlist(x)
+            if (length(x) == 0 || is.na(x[1]))
+              return("")
+            cleanHtml(as.character(x[1]))
+          }
+
           output <- function(name, value) {
             cat(name, "=", value, "\n", sep = "", file = Sys.getenv("GITHUB_OUTPUT"), append = TRUE)
           }
@@ -80,24 +89,16 @@ jobs:
             httr2::req_perform() |>
             httr2::resp_body_json(simplifyVector = TRUE)
 
-          title <- ifelse("title" %in% names(cr$message),
-            cleanHtml(cr$message$title),
-            "")
+          title <- first(cr$message$title)
+          year <- first(cr$message$issued$`date-parts`)
+          journal <- first(cr$message$`container-title`)
 
-          year <- ifelse("published" %in% names(cr$message),
-            cr$message$published$`date-parts`[1],
-            "")
-
-          journal <- ifelse("container-title" %in% names(cr$message),
-            cleanHtml(cr$message$`container-title`[[1]]),
-            "")
-
-          author <- ""
-          if ('author' %in% names(cr$message)) {
-            author <- paste(cleanHtml(cr$message$author$given[1]),
-                            cleanHtml(cr$message$author$family[1]),
-                            sep = " ")
-          }
+          # First author from whichever name parts exist; organisations such
+          # as consortia have only "name"
+          a <- cr$message$author
+          parts <- c(first(a$given), first(a$family))
+          parts <- parts[parts != ""]
+          author <- if (length(parts) > 0) paste(parts, collapse = " ") else first(a$name)
 
           er <- httr2::request("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi") |>
             httr2::req_url_query(db = "pubmed", term = paste0(doi, "[DOI]"), retmode = "json") |>
