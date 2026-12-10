@@ -91,6 +91,18 @@ def difficulty(experiments: int, figs_tables: int, supps: int, words: int) -> tu
     return score, label
 
 
+DIFFICULTY_LABELS = tuple(f"difficulty: {x}" for x in ("easy", "medium", "hard", "unknown"))
+DIFFICULTY_RE = re.compile(r"^- Difficulty index: \*\*\d+/10 \((easy|medium|hard)\)\*\*$", re.M)
+
+
+def difficulty_label(body: str) -> str:
+    """The issue label for a triage comment: easy, medium or hard as its
+    difficulty index says, unknown when it gives none (abstract only, no
+    experiments found, already in BugSigDB, or no triage)."""
+    m = DIFFICULTY_RE.search(body or "")
+    return f"difficulty: {m.group(1) if m else 'unknown'}"
+
+
 # --- Sanitising -------------------------------------------------------------
 
 

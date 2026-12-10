@@ -328,13 +328,17 @@ def test_comment_records_attachment():
 class _Issue:
     """Fake GitHub API for main(): one issue, its comments, and writes."""
 
-    def __init__(self, comments, search=None, body=None, permission="write", title="[Study]: New Curation"):
+    def __init__(self, comments, search=None, body=None, permission="write", title="[Study]: New Curation",
+                 labels=("paper to curate",), label_status=200):
         self.comments = comments
+        self.labels = list(labels)
+        self.label_status = label_status
         self.permission = permission
         self.title = title
         self.search = search or {}  # term -> [items]
         self.body = body or DOI_FORM.format("10.1089/chi.2015.0194")
         self.writes = []
+        self.difficulty = []  # (method, path, content) of difficulty label writes, kept apart
         self.queries = []
 
     def client(self):
@@ -356,8 +360,19 @@ class _Issue:
                 return httpx.Response(200, json={"items": list(items.values())})
             if request.method == "GET":
                 return httpx.Response(200, json={
-                    "labels": [{"name": "paper to curate"}], "user": {"type": "User"},
+                    "labels": [{"name": n} for n in self.labels], "user": {"type": "User"},
                     "body": self.body, "title": self.title})
+            if "/labels" in path and b"difficulty" in (request.content or path.encode()):
+                self.difficulty.append((request.method, path, request.content))
+                if self.label_status != 200:
+                    return httpx.Response(self.label_status, json={})
+                if request.method == "POST":
+                    for n in json.loads(request.content)["labels"]:
+                        if n not in self.labels:
+                            self.labels.append(n)
+                else:
+                    self.labels.remove(request.url.path.rsplit("/", 1)[1])
+                return httpx.Response(200, json=[{"name": n} for n in self.labels])
             self.writes.append((request.method, path, request.content))
             return httpx.Response(200, json={"html_url": "u"})
         return httpx.Client(base_url="https://api.github.com", transport=httpx.MockTransport(handler))
@@ -474,6 +489,9 @@ def test_newest_trusted_pdf_used_on_dispatch(monkeypatch):
     assert triage.main(["--issue", "1", "--post"]) == 0
     assert seen == [("2", False)]
     assert [w[:2] for w in fake.writes] == [("POST", "/repos/waldronlab/BugSigDBcuration/issues/1/comments")]
+    # the comment gives no difficulty index
+    assert fake.difficulty == [
+        ("POST", "/repos/waldronlab/BugSigDBcuration/issues/1/labels", b'{"labels":["difficulty: unknown"]}')]
 
 
 def test_comment_run_ignores_own_full_text(monkeypatch):
@@ -1060,3 +1078,83 @@ def test_no_experiments_no_difficulty():
     body = comment(p, _answer(experiments=[], result_locations=[]), "m", ["Metabolic"])
     assert "Difficulty index: unknown, as no experiments were found" in body
     assert "/10 (" not in body
+
+
+from render import details_comment, difficulty_label  # noqa: E402
+
+
+def test_difficulty_label():
+    full = comment(Paper(doi="10.1/x", source="jats",
+                         counts={"word_count": 4200, "n_figures": 4, "n_tables": 2,
+                                 "n_supplementary": 6}),
+                   _answer(), "claude-x", ["Metabolic"])
+    assert difficulty_label(full) == "difficulty: medium"
+    no_exp = comment(Paper(doi="10.1/x", source="jats"), _answer(experiments=[]), "c", [])
+    assert difficulty_label(no_exp) == "difficulty: unknown"
+    abstract = comment(Paper(doi="10.1/x", source="abstract"), _answer(), "c", [])
+    assert difficulty_label(abstract) == "difficulty: unknown"
+    assert difficulty_label(details_comment(Paper(doi="10.1/x"), "why")) == "difficulty: unknown"
+    assert difficulty_label("") == "difficulty: unknown"
+
+
+def test_difficulty_label_all_bands():
+    def body(n_exp, figs, supps, words):
+        p = Paper(doi="10.1/x", source="jats", counts={
+            "word_count": words, "n_figures": figs, "n_tables": 0, "n_supplementary": supps})
+        exps = [{"comparison": f"c{i}", "direction": "both"} for i in range(n_exp)]
+        return comment(p, _answer(experiments=exps), "c", [])
+    assert difficulty_label(body(1, 0, 0, 1000)) == "difficulty: easy"      # 1
+    assert difficulty_label(body(4, 5, 1, 5000)) == "difficulty: medium"    # 1+2+1+1+1
+    assert difficulty_label(body(10, 9, 4, 9000)) == "difficulty: hard"     # 1+3+2+2+2
+
+
+DIFF = "- Difficulty index: **8/10 (hard)**"
+
+
+def _label_run(monkeypatch, labels, body=MARKER + "\n" + DIFF + "\n", label_status=200):
+    fake = _Issue([_c(10, "/triage")], labels=labels, label_status=label_status)
+    monkeypatch.setattr(triage, "gh", fake.client)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(triage, "load_export", lambda: None)
+    monkeypatch.setattr(triage, "triage_doi", lambda doi, model, **kw: (_paper(), {}, {}, body))
+    code = triage.main(["--issue", "2222", "--post", "--comment", "10"])
+    return code, fake
+
+
+def test_main_sets_difficulty_label_and_drops_the_old_one(monkeypatch):
+    code, fake = _label_run(monkeypatch, ["paper to curate", "difficulty: unknown"])
+    path = "/repos/waldronlab/BugSigDBcuration/issues/2222/labels"
+    assert code == 0
+    assert fake.difficulty == [("POST", path, b'{"labels":["difficulty: hard"]}'),
+                               ("DELETE", path + "/difficulty: unknown", b"")]
+    assert fake.labels == ["paper to curate", "difficulty: hard"]
+
+
+def test_main_keeps_a_label_that_is_right(monkeypatch):
+    code, fake = _label_run(monkeypatch, ["paper to curate", "difficulty: hard"])
+    assert [d[0] for d in fake.difficulty] == ["POST"]  # adding is idempotent; nothing removed
+    assert fake.labels == ["paper to curate", "difficulty: hard"]
+
+
+def test_label_failure_still_posts_and_titles(monkeypatch, capsys):
+    code, fake = _label_run(monkeypatch, ["paper to curate"], label_status=500)
+    assert code == 0
+    assert "Could not set the difficulty label" in capsys.readouterr().out
+    assert [w[:2] for w in fake.writes] == [
+        ("POST", "/repos/waldronlab/BugSigDBcuration/issues/2222/comments"),
+        ("PATCH", "/repos/waldronlab/BugSigDBcuration/issues/2222")]  # comment, then title
+
+
+def test_set_difficulty_label_adds_before_removing():
+    calls = []
+
+    def handler(request):
+        calls.append((request.method, request.url.raw_path.decode()))
+        if request.method == "POST":
+            return httpx.Response(200, json=[{"name": "difficulty: unknown"}, {"name": "difficulty: hard"}])
+        return httpx.Response(404, json={})  # already gone: tolerated
+
+    api = httpx.Client(base_url="https://api.github.com", transport=httpx.MockTransport(handler))
+    triage.set_difficulty_label(api, "o/r", 5, "difficulty: hard")
+    assert calls == [("POST", "/repos/o/r/issues/5/labels"),
+                     ("DELETE", "/repos/o/r/issues/5/labels/difficulty%3A%20unknown")]
