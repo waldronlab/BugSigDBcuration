@@ -335,6 +335,7 @@ class _Issue:
         self.search = search or {}  # term -> [items]
         self.body = body or DOI_FORM.format("10.1089/chi.2015.0194")
         self.writes = []
+        self.difficulty = []  # difficulty label writes, kept apart from the others
         self.queries = []
 
     def client(self):
@@ -358,6 +359,9 @@ class _Issue:
                 return httpx.Response(200, json={
                     "labels": [{"name": "paper to curate"}], "user": {"type": "User"},
                     "body": self.body, "title": self.title})
+            if "/labels" in path and b"difficulty" in (request.content or path.encode()):
+                self.difficulty.append((request.method, request.content))
+                return httpx.Response(200, json=[])
             self.writes.append((request.method, path, request.content))
             return httpx.Response(200, json={"html_url": "u"})
         return httpx.Client(base_url="https://api.github.com", transport=httpx.MockTransport(handler))
@@ -474,6 +478,8 @@ def test_newest_trusted_pdf_used_on_dispatch(monkeypatch):
     assert triage.main(["--issue", "1", "--post"]) == 0
     assert seen == [("2", False)]
     assert [w[:2] for w in fake.writes] == [("POST", "/repos/waldronlab/BugSigDBcuration/issues/1/comments")]
+    # the comment gives no difficulty index
+    assert fake.difficulty == [("POST", b'{"labels":["difficulty: unknown"]}')]
 
 
 def test_comment_run_ignores_own_full_text(monkeypatch):
@@ -1060,3 +1066,37 @@ def test_no_experiments_no_difficulty():
     body = comment(p, _answer(experiments=[], result_locations=[]), "m", ["Metabolic"])
     assert "Difficulty index: unknown, as no experiments were found" in body
     assert "/10 (" not in body
+
+
+from render import details_comment, difficulty_label  # noqa: E402
+
+
+def test_difficulty_label():
+    full = comment(Paper(doi="10.1/x", source="jats",
+                         counts={"word_count": 4200, "n_figures": 4, "n_tables": 2,
+                                 "n_supplementary": 6}),
+                   _answer(), "claude-x", ["Metabolic"])
+    assert difficulty_label(full) == "difficulty: medium"
+    no_exp = comment(Paper(doi="10.1/x", source="jats"), _answer(experiments=[]), "c", [])
+    assert difficulty_label(no_exp) == "difficulty: unknown"
+    abstract = comment(Paper(doi="10.1/x", source="abstract"), _answer(), "c", [])
+    assert difficulty_label(abstract) == "difficulty: unknown"
+    assert difficulty_label(details_comment(Paper(doi="10.1/x"), "why")) == "difficulty: unknown"
+    assert difficulty_label("") == "difficulty: unknown"
+
+
+def test_set_difficulty_label_replaces_the_old_one():
+    calls = []
+
+    def handler(request):
+        calls.append((request.method, request.url.raw_path.decode()))
+        return httpx.Response(200, json=[])
+
+    api = httpx.Client(base_url="https://api.github.com", transport=httpx.MockTransport(handler))
+    triage.set_difficulty_label(api, "o/r", 5, "difficulty: hard",
+                                {"paper to curate", "difficulty: unknown"})
+    assert calls == [("DELETE", "/repos/o/r/issues/5/labels/difficulty%3A%20unknown"),
+                     ("POST", "/repos/o/r/issues/5/labels")]
+    calls.clear()
+    triage.set_difficulty_label(api, "o/r", 5, "difficulty: hard", {"difficulty: hard"})
+    assert calls == []
