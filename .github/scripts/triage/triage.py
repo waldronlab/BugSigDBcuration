@@ -442,15 +442,17 @@ def add_label(api: httpx.Client, repo: str, number: int, label: str) -> None:
     r.raise_for_status()
 
 
-def set_difficulty_label(api: httpx.Client, repo: str, number: int, label: str,
-                         current: set[str]) -> None:
-    """Give the issue this difficulty label and no other."""
-    for old in current & set(DIFFICULTY_LABELS) - {label}:
+def set_difficulty_label(api: httpx.Client, repo: str, number: int, label: str) -> None:
+    """Give the issue this difficulty label and no other. Adds before
+    removing, so a failure never leaves it with none; reads the labels
+    now, as people may have changed them while the triage ran."""
+    r = api.post(f"/repos/{repo}/issues/{number}/labels", json={"labels": [label]})
+    r.raise_for_status()
+    current = {lab["name"] for lab in r.json()}  # the issue's labels after adding
+    for old in (current & set(DIFFICULTY_LABELS)) - {label}:
         r = api.delete(f"/repos/{repo}/issues/{number}/labels/{quote(old, safe='')}")
         if r.status_code != 404:  # already gone
             r.raise_for_status()
-    if label not in current:
-        add_label(api, repo, number, label)
 
 
 def upsert_comment(api: httpx.Client, repo: str, number: int, body: str,
@@ -560,8 +562,7 @@ def main(argv=None) -> int:
             return
         print(upsert_comment(api, args.repo, args.issue, body, comments))
         try:
-            set_difficulty_label(api, args.repo, args.issue, difficulty_label(body),
-                                 {lab["name"] for lab in issue.get("labels", [])})
+            set_difficulty_label(api, args.repo, args.issue, difficulty_label(body))
         except httpx.HTTPError as e:
             print(f"::warning::Could not set the difficulty label: {e}")
         if existing is None:  # first comment: title the issue, as curation.yml did
