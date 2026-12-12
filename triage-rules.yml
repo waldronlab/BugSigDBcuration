@@ -1,0 +1,74 @@
+# Rules for the automated triage of `paper to curate` issues (issue #2220).
+#
+# Anyone with write access to this repository can edit this file. The triage
+# workflow applies the rules to each issue after it triages it, from what
+# its triage comment says, so the rules never call the LLM again. When this
+# file changes on main, the rules are also applied to open issues that
+# already have a triage comment (see existing_issues below).
+#
+# Each rule acts on an issue once; the triage comment records which rules
+# have. So a label someone removes, or an issue someone reopens, stays that
+# way. To make a rule act again, rename it.
+#
+# A rule:
+#   - name: lower-case-with-dashes     unique; recorded on the issues it acts on
+#     when:                            all conditions must hold; a list matches any of its values
+#       journal: [...]                 journal name as Crossref gives it (case does not matter)
+#       journal_regex: [...]           regular expression on the journal name (case does not matter)
+#       doi_prefix: [...]              e.g. "10.3389" for all Frontiers journals
+#       year: [...]                    publication year, e.g. "2024"
+#       disease_groups: [...]          names from .github/scripts/triage/disease_groups.yml
+#       host: [...]                    human, animal, other, unclear
+#       difficulty: [...]              easy, medium, hard, unknown
+#       source: [...]                  what the triage read: jats, pdf, attachment, abstract,
+#                                      bugsigdb (already curated), none (no triage)
+#     then:                            any of:
+#       add_labels: [...]
+#       remove_labels: [...]
+#       comment: text                  posted as a new comment (Markdown)
+#       close: not_planned             or completed; leave out to keep the issue open
+#       skip_llm: true                 new issues: give the paper's details only, without
+#                                      asking the LLM (not on /triage reruns, which ask for
+#                                      one); conditions can then only be journal,
+#                                      journal_regex, doi_prefix and year
+#     existing_issues: true            default; false applies the rule only to issues
+#                                      triaged for the first time from now on
+#
+# Make changes in a pull request, which checks this file: while it is not
+# valid, new issues are not triaged. "Apply triage rules" can be run by hand
+# as a dry run to see what a change would do to open issues.
+
+rules:
+  - name: frontiers-not-curated
+    when:
+      journal:
+        - Frontiers in Microbiology
+        - Frontiers in Cellular and Infection Microbiology
+      # All Frontiers journals instead:
+      # doi_prefix: "10.3389"
+    then:
+      skip_llm: true
+      add_labels: not curating
+      comment: >-
+        Thank you for suggesting this paper. BugSigDB is not currently curating
+        papers from this journal, so this issue is being closed.
+      close: not_planned
+    existing_issues: false
+
+  - name: label-crc
+    when:
+      disease_groups: CRC
+    then:
+      add_labels: CRC
+
+  - name: label-masld
+    when:
+      disease_groups: MASLD
+    then:
+      add_labels: MASLD
+
+  - name: label-women-health
+    when:
+      disease_groups: Women Health
+    then:
+      add_labels: Women Health

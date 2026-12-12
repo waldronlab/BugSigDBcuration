@@ -4,8 +4,9 @@ name: Automated triage of papers to curate
 # the paper's details (title, author, journal, year, DOI, PMID; this replaced
 # curation.yml) and a triage. A member's comment attaching a PDF redoes it when
 # the full text was missing; a comment line starting with /triage, by someone
-# with write access, redoes it in any case. See issue #2220 and
-# .github/scripts/triage/.
+# with write access, redoes it in any case. Then it applies the rules in
+# triage-rules.yml (labels, comments, closing; skip_llm ones before asking
+# the model). See issue #2220 and .github/scripts/triage/.
 
 on:
   issues:

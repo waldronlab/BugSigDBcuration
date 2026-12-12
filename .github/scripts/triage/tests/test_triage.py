@@ -10,6 +10,13 @@ from render import MARKER, clean, comment, difficulty, parse_doi, safe_url  # no
 from retrieve import Paper, parse_jats  # noqa: E402
 from triage import build_messages, disease_groups, schema  # noqa: E402
 
+@pytest.fixture(autouse=True)
+def _no_rules(monkeypatch):
+    """main() reads triage-rules.yml; these tests do not depend on it."""
+    import triage as t
+    monkeypatch.setattr(t, "load_rules", lambda names: [])
+
+
 DOI_FORM = """### The Digital Object Identifier (DOI)
 
 {}
@@ -386,7 +393,7 @@ def _run_main(monkeypatch, comments, comment_id, paper=None):
 
     monkeypatch.setattr(triage, "load_export", lambda: None)
 
-    def fake_triage_doi(doi, model, attachment=None, require_attachment=False, export=None, form_pmid=""):
+    def fake_triage_doi(doi, model, attachment=None, require_attachment=False, export=None, form_pmid="", rules=None):
         calls.append(attachment)
         p = paper or Paper(doi=doi, source="pdf", attachment_id=attachment["id"] if attachment else "")
         if require_attachment and not p.attachment_id:
@@ -483,7 +490,7 @@ def test_newest_trusted_pdf_used_on_dispatch(monkeypatch):
     monkeypatch.setattr(triage, "gh", fake.client)
     seen = []
     monkeypatch.setattr(triage, "load_export", lambda: None)
-    monkeypatch.setattr(triage, "triage_doi", lambda doi, model, attachment=None, require_attachment=False, export=None, form_pmid="":
+    monkeypatch.setattr(triage, "triage_doi", lambda doi, model, attachment=None, require_attachment=False, export=None, form_pmid="", rules=None:
                         (seen.append((attachment["id"], require_attachment)),
                          Paper(doi=doi), {}, {}, MARKER)[1:])
     assert triage.main(["--issue", "1", "--post"]) == 0
@@ -641,7 +648,7 @@ def test_main_triages_without_export(monkeypatch, capsys):
     monkeypatch.setattr(triage, "load_export", broken)
     got = {}
 
-    def fake_triage_doi(doi, model, attachment=None, require_attachment=False, export="unset", form_pmid=""):
+    def fake_triage_doi(doi, model, attachment=None, require_attachment=False, export="unset", form_pmid="", rules=None):
         got["export"] = export
         return Paper(doi=doi), {}, {}, MARKER
 
@@ -693,7 +700,7 @@ def _dup_main(monkeypatch, search, body=None, pmid="27007700"):
     monkeypatch.setattr(triage, "load_export", lambda: None)
     got = {}
 
-    def fake_triage_doi(doi, model, attachment=None, require_attachment=False, export=None, form_pmid=""):
+    def fake_triage_doi(doi, model, attachment=None, require_attachment=False, export=None, form_pmid="", rules=None):
         got["form_pmid"] = form_pmid
         return Paper(doi=doi, pmid=pmid), {}, {}, "x\n\n**Links:** l\n"
 
@@ -940,7 +947,7 @@ def _rerun(monkeypatch, comments, permission="write", fail=False, body=MARKER + 
     monkeypatch.setattr(triage, "fetch_paper", lambda doi, http=None, allow_pdf=True: _paper(title=title))
     calls = []
 
-    def fake_triage_doi(doi, model, attachment=None, require_attachment=False, export=None, form_pmid=""):
+    def fake_triage_doi(doi, model, attachment=None, require_attachment=False, export=None, form_pmid="", rules=None):
         calls.append((attachment, require_attachment))
         if fail:
             raise RuntimeError("model stopped")
