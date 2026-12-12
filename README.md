@@ -15,3 +15,9 @@ Outreachy applicants see https://github.com/waldronlab/BugSigDBcuration/issues/9
 * [BugSigDBStats](https://github.com/waldronlab/BugSigDBStats): Statistics and trends of BugSigDB
 * [BugSigDBPaper](https://github.com/waldronlab/BugSigDBPaper): Reproduces analyses of the [Nature Biotechnology publication](https://www.nature.com/articles/s41587-023-01872-y)
 * Join the [#bugsigdb channel](https://community-bioc.zulipchat.com/#narrow/channel/507638-bugsigdb) of the [community-bioc Zulip team](https://community-bioc.zulipchat.com/)
+
+# Automated triage rules
+
+New `paper to curate` issues get an automated triage comment (see [#2220](https://github.com/waldronlab/BugSigDBcuration/issues/2220)). Anyone with write access can add mechanical follow-up actions in [`triage-rules.yml`](triage-rules.yml), such as labelling issues by disease group, or commenting on and closing issues for journals we are not curating. Rules are decided from what the triage comment already says, so they never call the LLM again. A rule can also skip the LLM for new issues by journal or DOI prefix.
+
+The triage applies the rules to each issue it triages. When `triage-rules.yml` changes on `main`, the **Apply triage rules** workflow also applies them to open issues that already have a triage comment, except rules marked `existing_issues: false`. To preview first, run that workflow by hand: it is a dry run by default. Each rule acts on an issue only once, so removing a label a rule added, or reopening an issue it closed, sticks.

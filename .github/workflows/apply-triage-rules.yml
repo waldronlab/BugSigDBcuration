@@ -1,0 +1,96 @@
+name: Apply triage rules
+
+# Applies triage-rules.yml to open `paper to curate` issues that already have
+# a triage comment, from what that comment says: no LLM. Runs when the file
+# changes on main, and by hand (a dry run by default). Pull requests that
+# change the rules or the scripts get the file checked and the tests run.
+# The triage workflow (triage.yml) applies the rules to new issues itself.
+
+on:
+  push:
+    branches: [main]
+    paths: [triage-rules.yml]
+  pull_request:
+    paths:
+      - triage-rules.yml
+      - .github/scripts/triage/**
+      - .github/workflows/apply-triage-rules.yml
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only say what would be done
+        type: boolean
+        default: true
+      issue_number:
+        description: Only this issue (leave empty for all open ones)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apply-triage-rules-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/triage
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/scripts/triage/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          pip install --require-hashes -r .github/scripts/triage/requirements.txt
+          pip install pytest
+
+      - name: Check triage-rules.yml
+        run: python -I .github/scripts/triage/apply_rules.py --check
+
+      - name: Tests
+        run: python -m pytest -q .github/scripts/triage/tests
+
+  apply:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          # triage-rules.yml is at the root, which a sparse checkout always includes
+          sparse-checkout: .github/scripts/triage
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/scripts/triage/requirements.txt
+
+      - name: Install dependencies
+        run: pip install --require-hashes -r .github/scripts/triage/requirements.txt
+
+      - name: Apply the rules
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          # "true" or empty; pushes to main are never dry runs
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || '' }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+        run: >-
+          python -I .github/scripts/triage/apply_rules.py
+          ${ISSUE_NUMBER:+--issue "$ISSUE_NUMBER"}
+          ${DRY_RUN:+--dry-run}

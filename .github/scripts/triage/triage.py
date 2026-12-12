@@ -38,6 +38,9 @@ from render import (  # noqa: E402
     DIFFICULTY_LABELS, MARKER, add_duplicates, comment, curated_comment, details_comment,
     difficulty_label, parse_doi, parse_form_pmid, triage_source)
 from retrieve import Paper, client, download_pdf, fetch_paper  # noqa: E402
+from rules import (  # noqa: E402
+    RulesError, applied_rules, apply, describe, due, facts_from_comment, facts_from_paper,
+    load_rules, with_applied)
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_REPO = "waldronlab/BugSigDBcuration"
@@ -259,13 +262,15 @@ def use_attachment(paper: Paper, attachment: dict | None, http=None) -> bool:
 
 
 def triage_doi(doi: str, model: str, anthropic_client=None, http=None, attachment=None,
-               require_attachment: bool = False, export=None, form_pmid: str = ""):
+               require_attachment: bool = False, export=None, form_pmid: str = "",
+               rules: list | None = None):
     """Returns (paper, answer, usage, comment); answer etc. are None when
     there is nothing to send to the model, or, with require_attachment, when
     the attached PDF is not what the triage would be made from.
 
     A paper already in BugSigDB (export) gets a summary of its curation and
-    no model call; with require_attachment, nothing."""
+    no model call; with require_attachment, nothing. So does a paper a
+    rule with skip_llm matches, which gets its details only."""
     studies = export.find(doi=doi) if export else []
     paper = fetch_paper(doi, http=http, allow_pdf=not studies)
     # The form's PMID only when Europe PMC gives none: a typo there must not
@@ -278,6 +283,14 @@ def triage_doi(doi: str, model: str, anthropic_client=None, http=None, attachmen
             paper.notes.append(f"already in BugSigDB as {studies[0].name}")
             return paper, None, None, None
         return paper, None, None, curated_comment(paper, studies, export.stamp, attachment)
+    facts = facts_from_paper(paper)
+    skip = next((r for r in rules or [] if r.skip_llm and r.matches(facts)), None)
+    if skip:
+        paper.notes.append(f"not triaged: rule {skip.name}")
+        if require_attachment:
+            return paper, None, None, None
+        return paper, None, None, details_comment(
+            paper, f"papers like this are not triaged (rule `{skip.name}` in triage-rules.yml)")
     used = use_attachment(paper, attachment, http)
     if require_attachment and not used:
         return paper, None, None, None
@@ -484,6 +497,12 @@ def main(argv=None) -> int:
     ap.add_argument("--comment", type=int, help="id of a new comment that may attach a PDF")
     args = ap.parse_args(argv)
 
+    try:
+        rules = load_rules([g["name"] for g in disease_groups()])
+    except RulesError as e:  # triage without them rather than not at all
+        print(f"::error::triage-rules.yml: {e}; triaging without the rules.")
+        rules = []
+
     api = gh()
     doi = args.doi
     issue: dict = {}
@@ -555,8 +574,13 @@ def main(argv=None) -> int:
             except httpx.HTTPError as e:
                 print(f"::warning::Search for other issues about this paper failed: {e}")
             body = add_duplicates(body, others)
+        # Rules act once per issue: those a rerun's comment records are done
+        done = applied_rules(existing.get("body") or "") if existing else set()
+        todo = due(rules, facts_from_comment(body, [g["name"] for g in disease_groups()]), done)
+        body = with_applied(body, done | {r.name for r in todo})
         print(json.dumps({"source": paper.source, "notes": paper.notes,
-                          "same_paper": [o["number"] for o in others]}), file=sys.stderr)
+                          "same_paper": [o["number"] for o in others],
+                          "rules": {r.name: describe(r) for r in todo}}), file=sys.stderr)
         if not args.post:
             print(body)
             return
@@ -575,6 +599,10 @@ def main(argv=None) -> int:
                 add_label(api, args.repo, args.issue, DUPLICATE_LABEL)
             except httpx.HTTPError as e:
                 print(f"::warning::Could not add the '{DUPLICATE_LABEL}' label: {e}")
+        labels = {lab["name"] for lab in issue.get("labels", [])} | {difficulty_label(body)}
+        for rule in todo:
+            for w in apply(api, args.repo, args.issue, rule, labels):
+                print(f"::warning::{w}")
 
     def details_only(reason: str, paper: Paper | None = None) -> None:
         """The paper's details without a triage; never replaces a triage."""
@@ -615,7 +643,7 @@ def main(argv=None) -> int:
     try:
         paper, answer, usage, body = triage_doi(
             doi, args.model, attachment=attachment, require_attachment=pdf_only, export=export,
-            form_pmid=form_pmid)
+            form_pmid=form_pmid, rules=rules)
     except Exception as e:
         if pdf_only:
             raise
