@@ -198,9 +198,15 @@ def _groups(text: str, names: list[str]) -> list[str]:
     return out
 
 
+def _lf(body: str) -> str:
+    """A comment edited in the web page may have CRLF line ends."""
+    return (body or "").replace("\r\n", "\n")
+
+
 def facts_from_comment(body: str, group_names: list[str]) -> dict:
     """What a triage comment says about the paper. Facts it does not give
     are "" (or [] for disease groups), and no condition on them holds."""
+    body = _lf(body)
     lines = (body or "").splitlines()
     facts = {"journal": "", "doi": "", "year": "", "host": "", "disease_groups": [],
              "difficulty": "", "source": ""}
@@ -232,14 +238,14 @@ def facts_from_comment(body: str, group_names: list[str]) -> dict:
 
 
 def applied_rules(body: str) -> set[str]:
-    m = APPLIED_RE.search(body or "")
+    m = APPLIED_RE.search(_lf(body))
     return {x.strip() for x in m.group(1).split(",") if x.strip()} if m else set()
 
 
 def with_applied(body: str, names: set[str]) -> str:
     """The comment with its hidden line listing these rules (none: no line),
     after its other hidden lines (marker, source), where readers never see it."""
-    lines = [ln for ln in (body or "").split("\n") if not APPLIED_RE.fullmatch(ln)]
+    lines = [ln for ln in _lf(body).split("\n") if not APPLIED_RE.fullmatch(ln)]
     if names:
         k = 0
         while k < len(lines) and lines[k].startswith("<!-- "):
@@ -257,10 +263,15 @@ def due(rules: list[Rule], facts: dict, done: set[str], existing_only: bool = Fa
 # --- Actions ----------------------------------------------------------------
 
 
-def rule_comment(rule: Rule) -> str:
+def rule_comment(rule: Rule, repo: str) -> str:
     return (f"{RULE_COMMENT.format(rule.name)}\n{rule.comment}\n\n"
-            f"<sub>Rule `{rule.name}` in [triage-rules.yml](../blob/main/triage-rules.yml), "
+            f"<sub>Rule `{rule.name}` in [triage-rules.yml](https://github.com/{repo}/blob/main/"
+            "triage-rules.yml), "
             "applied by the triage workflow.</sub>\n")
+
+
+def labels_used(rules: list[Rule]) -> set[str]:
+    return {x for r in rules for x in r.add_labels + r.remove_labels}
 
 
 def describe(rule: Rule) -> str:
@@ -305,7 +316,7 @@ def apply(api, repo: str, number: int, rule: Rule, labels: set[str]) -> list[str
             labels.discard(lab)
     if rule.comment:
         attempt("comment", lambda: api.post(
-            f"/repos/{repo}/issues/{number}/comments", json={"body": rule_comment(rule)}))
+            f"/repos/{repo}/issues/{number}/comments", json={"body": rule_comment(rule, repo)}))
     if rule.close:
         attempt("close the issue", lambda: api.patch(
             f"/repos/{repo}/issues/{number}", json={"state": "closed", "state_reason": rule.close}))

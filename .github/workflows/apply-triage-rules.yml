@@ -62,7 +62,10 @@ jobs:
         run: python -m pytest -q .github/scripts/triage/tests
 
   apply:
-    if: github.event_name != 'pull_request'
+    # Real runs only with main's rules, which a pull request has checked
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' || inputs.dry_run)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

@@ -174,13 +174,19 @@ def test_other_journals_still_go_to_the_model(monkeypatch):
 class _Api:
     def __init__(self, status=200):
         self.calls, self.status = [], status
+        self.comment_bodies = {}  # id -> body, for GET of one comment
+        self.comment_lists = []  # successive answers to GET of an issue's comments
 
     def client(self):
         def handler(request):
             body = json.loads(request.content) if request.content else None
             self.calls.append((request.method, request.url.path, body))
             if request.method == "GET" and request.url.path.endswith("/comments"):
-                return httpx.Response(200, json=self.comments)
+                return httpx.Response(200, json=self.comment_lists.pop(0) if self.comment_lists
+                                      else self.comments)
+            if request.method == "GET" and "/issues/comments/" in request.url.path:
+                cid = int(request.url.path.rsplit("/", 1)[1])
+                return httpx.Response(200, json={"id": cid, "body": self.comment_bodies[cid]})
             if request.method == "GET" and request.url.path.endswith("/issues/7"):
                 return httpx.Response(200, json=self.issue)
             if request.method == "GET":
@@ -211,18 +217,26 @@ def test_apply_reports_failures_and_carries_on():
     assert len(warnings) == 3 and len(api.calls) >= 3
 
 
-def _main_with(monkeypatch, comments, rules):
+def _main_with(monkeypatch, comments, rules, later_comments=None, journal="Gut"):
     api = _Api()
     api.comments = comments
+    if later_comments is not None:
+        api.comment_lists = [comments, later_comments]
     api.issue = {"labels": [{"name": "paper to curate"}], "user": {"type": "User"}, "title": "[Study]: x",
                  "body": "### The Digital Object Identifier (DOI)\n\n10.1000/x\n"}
     monkeypatch.setattr(triage, "gh", api.client)
     monkeypatch.setattr(triage, "load_rules", lambda names: rules)
     monkeypatch.setattr(triage, "load_export", lambda: None)
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
-    monkeypatch.setattr(triage, "triage_doi", lambda doi, model, **kw: (
-        _paper(doi=doi, journal="Gut"), {}, {}, comment(_paper(doi=doi, journal="Gut"), _answer(), "m", GROUPS)))
+    seen = {}
+
+    def fake_triage_doi(doi, model, **kw):
+        seen["rules"] = kw.get("rules")
+        p = _paper(doi=doi, journal=journal)
+        return p, {}, {}, comment(p, _answer(), "m", GROUPS)
+    monkeypatch.setattr(triage, "triage_doi", fake_triage_doi)
     assert triage.main(["--issue", "7", "--post", "--force"]) == 0
+    api.seen = seen
     return api.calls
 
 
@@ -243,7 +257,46 @@ def test_rerun_keeps_applied_rules_and_does_not_repeat_them(monkeypatch):
     assert not any(b == {"labels": ["Women Health"]} for _, _, b in calls)
 
 
-def test_invalid_rules_file_does_not_stop_triage(monkeypatch, capsys):
+def test_existing_issue_gets_rules_for_existing_issues_only(monkeypatch):
+    """A rerun or a PDF on an issue triaged before: no skip_llm, and no
+    rule marked existing_issues: false."""
+    old = MARKER + "\n<!-- source: abstract -->\nold"
+    rules = _rules(FRONTIERS, WOMEN)
+    calls = _main_with(monkeypatch, [{"id": 1, "body": old, "user": {"login": triage.COMMENT_LOGIN}}],
+                       rules, journal="Frontiers in Microbiology")
+    edited = next(b["body"] for m, p, b in calls if m == "PATCH" and p.endswith("/comments/1"))
+    assert applied_rules(edited) == {"women"}
+    assert not any(m == "PATCH" and p.endswith("/issues/7") for m, p, _ in calls)  # not closed
+
+
+def test_new_issue_gets_skip_llm_rules(monkeypatch):
+    rules = _rules(FRONTIERS, WOMEN)
+
+    calls = _main_with(monkeypatch, [], rules, journal="Frontiers in Microbiology")
+    assert ("PATCH", "/repos/waldronlab/BugSigDBcuration/issues/7",
+            {"state": "closed", "state_reason": "not_planned"}) in calls
+
+
+def test_rules_recorded_during_the_run_are_not_repeated(monkeypatch):
+    """The rules workflow recorded a rule while the triage was running."""
+    old = MARKER + "\n<!-- source: abstract -->\nold"
+    later = with_applied(old, {"women"})
+    calls = _main_with(monkeypatch, [{"id": 1, "body": old, "user": {"login": triage.COMMENT_LOGIN}}],
+                       _rules(WOMEN),
+                       later_comments=[{"id": 1, "body": later, "user": {"login": triage.COMMENT_LOGIN}}])
+    edited = next(b["body"] for m, p, b in calls if m == "PATCH" and p.endswith("/comments/1"))
+    assert applied_rules(edited) == {"women"}
+    assert not any(b == {"labels": ["Women Health"]} for _, _, b in calls)
+
+
+def test_crlf_comment():
+    body = with_applied(comment(_paper(), _answer(), "m", GROUPS), {"women"}).replace("\n", "\r\n")
+    assert applied_rules(body) == {"women"}
+    assert facts_from_comment(body, GROUPS)["disease_groups"] == ["Women Health"]
+    assert with_applied(body, {"women", "x"}).count("rules-applied") == 1
+
+
+def test_invalid_rules_file_stops_triage(monkeypatch, capsys):
     def broken(names):
         raise RulesError("bad")
     api = _Api()
@@ -254,8 +307,9 @@ def test_invalid_rules_file_does_not_stop_triage(monkeypatch, capsys):
     monkeypatch.setattr(triage, "load_export", lambda: None)
     monkeypatch.setattr(triage, "triage_doi", lambda doi, model, **kw: (
         _paper(doi=doi), {}, {}, comment(_paper(doi=doi), _answer(), "m", GROUPS)))
-    assert triage.main(["--issue", "7", "--post", "--force"]) == 0
-    assert "::error::triage-rules.yml: bad" in capsys.readouterr().out
+    assert triage.main(["--issue", "7", "--post", "--force"]) == 1
+    assert "::error file=triage-rules.yml::bad" in capsys.readouterr().out
+    assert not [c for c in api.calls if c[0] != "GET"]
 
 
 # --- Backfill ---------------------------------------------------------------
@@ -266,6 +320,7 @@ def _backfill(monkeypatch, argv, rules, issues):
     monkeypatch.setattr(apply_rules, "gh", api.client)
     monkeypatch.setattr(apply_rules, "load_rules", lambda names: rules)
     monkeypatch.setattr(apply_rules, "open_issues", lambda api, repo, number=None: issues)
+    api.comment_bodies = {c["id"]: c["body"] for it in issues for c in it["comments"]}
     return apply_rules.main(argv), api.calls
 
 
@@ -290,10 +345,22 @@ def test_backfill(monkeypatch, capsys):
     code, calls = _backfill(monkeypatch, [], rules, issues)
     out = capsys.readouterr().out
     assert code == 0 and "frontiers: existing_issues is false" in out
-    writes = [(m, p) for m, p, _ in calls]
+    writes = [(m, p) for m, p, _ in calls if m != "GET"]
     assert writes == [("PATCH", "/repos/waldronlab/BugSigDBcuration/issues/comments/101"),
                       ("POST", "/repos/waldronlab/BugSigDBcuration/issues/1/labels")]
-    assert applied_rules(calls[0][2]["body"]) == {"women"}
+    assert applied_rules(next(b for m, _, b in calls if m == "PATCH")["body"]) == {"women"}
+
+
+def test_backfill_does_not_overwrite_a_newer_comment(monkeypatch, capsys):
+    women = comment(_paper(), _answer(), "m", GROUPS)
+    api = _Api()
+    newer = with_applied(women.replace("Host:** human", "Host:** animal"), {"women"})
+    api.comment_bodies = {101: newer}
+    monkeypatch.setattr(apply_rules, "gh", api.client)
+    monkeypatch.setattr(apply_rules, "load_rules", lambda names: _rules(WOMEN))
+    monkeypatch.setattr(apply_rules, "open_issues", lambda api, repo, number=None: [_issue(1, women)])
+    assert apply_rules.main([]) == 0
+    assert not [c for c in api.calls if c[0] != "GET"]  # already done, per the newer comment
 
 
 def test_backfill_all_rules_needs_dry_run(monkeypatch):

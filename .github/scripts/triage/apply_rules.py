@@ -29,8 +29,8 @@ sys.path.insert(0, str(HERE))
 
 from render import parse_doi  # noqa: E402
 from rules import (  # noqa: E402
-    RulesError, applied_rules, apply, describe, due, facts_from_comment, load_rules,
-    with_applied)
+    RulesError, applied_rules, apply, describe, due, facts_from_comment, labels_used,
+    load_rules, with_applied)
 from triage import (  # noqa: E402
     COMMENT_LOGIN, DEFAULT_REPO, LABEL, disease_groups, find_triage, gh, list_comments)
 
@@ -113,6 +113,15 @@ def main(argv=None) -> int:
         return 1
     print(f"triage-rules.yml: {len(rules)} rule(s): {', '.join(r.name for r in rules) or 'none'}")
     if args.check:
+        try:  # a typo would make GitHub create a new label
+            r = gh().get(f"/repos/{args.repo}/labels", params={"per_page": 100})
+            r.raise_for_status()
+            have = {lab["name"] for lab in r.json()}
+            for lab in sorted(labels_used(rules) - have):
+                print(f"::warning file=triage-rules.yml::label '{lab}' does not exist yet; "
+                      "the first rule to add it will create it")
+        except Exception as e:  # noqa: BLE001  (the check of the file itself passed)
+            print(f"Could not list the repository's labels: {e}")
         return 0
     if args.all_rules and not args.dry_run:
         ap.error("--all-rules is for dry runs; set existing_issues: true in the file instead")
@@ -122,18 +131,36 @@ def main(argv=None) -> int:
     api = gh()
     issues = open_issues(api, args.repo, args.issue)
     tally, no_triage, failed = collections.Counter(), [], 0
-    for it in issues:
-        triage = find_triage(it["comments"])
-        if triage is None:
-            no_triage.append(it["number"])
-            continue
+
+    def due_for(triage: dict, it: dict):
+        """(body, rules done, rules due) for this triage comment, or None."""
         body = triage.get("body") or ""
         facts = facts_from_comment(body, names)
         facts["doi"] = facts["doi"] or parse_doi(it["body"]) or ""
         done = applied_rules(body)
         todo = due(rules, facts, done, existing_only=not args.all_rules)
-        if not todo:
+        return (body, done, todo) if todo else None
+
+    for it in issues:
+        triage = find_triage(it["comments"])
+        if triage is None:
+            no_triage.append(it["number"])
             continue
+        found = due_for(triage, it)
+        if found and not args.dry_run:
+            # The list may be minutes old: a triage may have changed the
+            # comment since, and must not be overwritten with the old text
+            r = api.get(f"/repos/{args.repo}/issues/comments/{triage['id']}")
+            if r.status_code >= 400:
+                print(f"::warning::#{it['number']}: could not read the triage comment "
+                      f"({r.status_code}); skipped")
+                failed += 1
+                continue
+            triage = r.json()
+            found = due_for(triage, it)
+        if not found:
+            continue
+        body, done, todo = found
         for r in todo:
             tally[r.name] += 1
             print(f"#{it['number']}: {r.name}: {describe(r)}")

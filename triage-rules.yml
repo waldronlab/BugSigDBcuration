@@ -28,13 +28,15 @@
 #       comment: text                  posted as a new comment (Markdown)
 #       close: not_planned             or completed; leave out to keep the issue open
 #       skip_llm: true                 new issues: give the paper's details only, without
-#                                      asking the LLM; conditions can then only be journal,
+#                                      asking the LLM (not on /triage reruns, which ask for
+#                                      one); conditions can then only be journal,
 #                                      journal_regex, doi_prefix and year
-#     existing_issues: true            default; false applies the rule to newly triaged
-#                                      issues (and /triage reruns) only
+#     existing_issues: true            default; false applies the rule only to issues
+#                                      triaged for the first time from now on
 #
-# Check a change before merging: the pull request runs a check of this file,
-# and "Apply triage rules" can be run by hand as a dry run.
+# Make changes in a pull request, which checks this file: while it is not
+# valid, new issues are not triaged. "Apply triage rules" can be run by hand
+# as a dry run to see what a change would do to open issues.
 
 rules:
   - name: frontiers-not-curated

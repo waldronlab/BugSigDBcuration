@@ -499,9 +499,11 @@ def main(argv=None) -> int:
 
     try:
         rules = load_rules([g["name"] for g in disease_groups()])
-    except RulesError as e:  # triage without them rather than not at all
-        print(f"::error::triage-rules.yml: {e}; triaging without the rules.")
-        rules = []
+    except RulesError as e:
+        # Not without them: skip_llm rules would no longer save the LLM calls.
+        # The pull request check catches this before it reaches main.
+        print(f"::error file=triage-rules.yml::{e}; not triaging until it is fixed.")
+        return 1
 
     api = gh()
     doi = args.doi
@@ -574,9 +576,20 @@ def main(argv=None) -> int:
             except httpx.HTTPError as e:
                 print(f"::warning::Search for other issues about this paper failed: {e}")
             body = add_duplicates(body, others)
-        # Rules act once per issue: those a rerun's comment records are done
-        done = applied_rules(existing.get("body") or "") if existing else set()
-        todo = due(rules, facts_from_comment(body, [g["name"] for g in disease_groups()]), done)
+        # Rules act once per issue: those the comment records are done. Read
+        # it again, as the rules workflow may have changed it during this run.
+        latest, fresh = existing, comments
+        if args.post and args.issue:
+            try:
+                fresh = list_comments(api, args.repo, args.issue)
+                latest = find_triage(fresh)
+            except httpx.HTTPError as e:
+                print(f"::warning::Could not read the comments again: {e}")
+        done = applied_rules(latest.get("body") or "") if latest else set()
+        # Issues triaged before get the rules for existing issues only, as
+        # the rules workflow gives them
+        todo = due(rules, facts_from_comment(body, [g["name"] for g in disease_groups()]), done,
+                   existing_only=latest is not None)
         body = with_applied(body, done | {r.name for r in todo})
         print(json.dumps({"source": paper.source, "notes": paper.notes,
                           "same_paper": [o["number"] for o in others],
@@ -584,7 +597,7 @@ def main(argv=None) -> int:
         if not args.post:
             print(body)
             return
-        print(upsert_comment(api, args.repo, args.issue, body, comments))
+        print(upsert_comment(api, args.repo, args.issue, body, fresh))
         try:
             set_difficulty_label(api, args.repo, args.issue, difficulty_label(body))
         except httpx.HTTPError as e:
@@ -643,7 +656,8 @@ def main(argv=None) -> int:
     try:
         paper, answer, usage, body = triage_doi(
             doi, args.model, attachment=attachment, require_attachment=pdf_only, export=export,
-            form_pmid=form_pmid, rules=rules)
+            # skip_llm is for new issues; a rerun asks for a triage
+            form_pmid=form_pmid, rules=rules if existing is None else [])
     except Exception as e:
         if pdf_only:
             raise
