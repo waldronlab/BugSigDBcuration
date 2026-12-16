@@ -12,10 +12,6 @@ Usage:
 
 Environment: ANTHROPIC_API_KEY, TRIAGE_MODEL, GITHUB_TOKEN (for --issue),
 GITHUB_REPOSITORY, MAX_RUNS_PER_DAY (cap, checked only with --post in Actions).
-In Actions, instead of ANTHROPIC_API_KEY: ANTHROPIC_FEDERATION_RULE_ID,
-ANTHROPIC_ORGANIZATION_ID, ANTHROPIC_SERVICE_ACCOUNT_ID and
-ANTHROPIC_WORKSPACE_ID, which exchange the job's own OIDC token for a
-short-lived one (workload identity federation; see model_client).
 """
 
 from __future__ import annotations
@@ -202,90 +198,15 @@ def build_messages(paper: Paper) -> list[dict]:
     return [{"role": "user", "content": content}]
 
 
-# Workload identity federation: the job's GitHub OIDC token is exchanged for an
-# Anthropic token that lasts minutes, under a rule that accepts only triage.yml
-# on main of this repository. No API key is stored. None of these is a secret.
-FEDERATION_VARS = (
-    "ANTHROPIC_FEDERATION_RULE_ID",
-    "ANTHROPIC_ORGANIZATION_ID",
-    "ANTHROPIC_SERVICE_ACCOUNT_ID",
-    "ANTHROPIC_WORKSPACE_ID",
-)
-FEDERATION_AUDIENCE = "https://api.anthropic.com"
-
-
-class FederationError(RuntimeError):
-    """No GitHub OIDC token, or incomplete settings. The message holds no token."""
-
-
-def github_identity_token(transport: httpx.BaseTransport | None = None) -> str:
-    """A fresh OIDC token for this job, from GitHub (the job needs
-    `id-token: write`). Called again for each exchange, so a long run never
-    sends one that has expired. Errors never include either token."""
-    url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL")
-    bearer = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
-    if not url or not bearer:
-        raise FederationError("No GitHub OIDC token: the job needs `permissions: id-token: write`")
-    # The URL has its own query (api-version), which httpx's params= would replace
-    url += ("&" if "?" in url else "?") + "audience=" + quote(FEDERATION_AUDIENCE, safe="")
-    try:
-        # No proxy from the environment: the token goes only to GitHub
-        with httpx.Client(transport=transport, timeout=20, trust_env=False) as http:
-            r = http.get(url, headers={"Authorization": f"Bearer {bearer}"})
-    except httpx.HTTPError as e:
-        raise FederationError(f"GitHub's OIDC token could not be got ({type(e).__name__})") from None
-    try:
-        value = r.json().get("value") if r.status_code == 200 else None
-    except ValueError:
-        value = None
-    if not isinstance(value, str) or not value:
-        raise FederationError(f"GitHub gave no OIDC token ({r.status_code})")
-    return value
-
-
-def model_client():
-    """The client for the model's API: federation when its four identifiers are
-    set (and no API key is), otherwise the SDK's default, which reads
-    ANTHROPIC_API_KEY."""
-    import anthropic
-
-    given = {v: os.environ.get(v, "").strip() for v in FEDERATION_VARS}
-    if not any(given.values()) or os.environ.get("ANTHROPIC_API_KEY"):
-        return anthropic.Anthropic()
-    missing = [v for v, value in given.items() if not value]
-    if missing:
-        raise FederationError(f"Federation needs all four identifiers; missing: {', '.join(missing)}")
-    return anthropic.Anthropic(credentials=anthropic.WorkloadIdentityCredentials(
-        identity_token_provider=github_identity_token,
-        federation_rule_id=given["ANTHROPIC_FEDERATION_RULE_ID"],
-        organization_id=given["ANTHROPIC_ORGANIZATION_ID"],
-        service_account_id=given["ANTHROPIC_SERVICE_ACCOUNT_ID"],
-        workspace_id=given["ANTHROPIC_WORKSPACE_ID"],
-    ))
-
-
-def failure(e: BaseException) -> str:
-    """What went wrong, for the public log. The SDK reports a failed token
-    exchange as a connection error, and its cause says why; the cause's text
-    is shown only for errors written to hold no token (ours, and the SDK's
-    redacted one), since another's can quote a request header."""
-    import anthropic
-
-    text = f"{type(e).__name__}: {e}"
-    cause = e.__cause__
-    if cause is None:
-        return text
-    if isinstance(cause, (FederationError, anthropic.WorkloadIdentityError)):
-        return f"{text} ({type(cause).__name__}: {cause})"
-    return f"{text} ({type(cause).__name__})"
-
 def ask_model(paper: Paper, model: str, anthropic_client=None) -> tuple[dict, dict]:
+    import anthropic
+
     groups = disease_groups()
     names = [g["name"] for g in groups]
     system = SYSTEM.replace(
         "{groups}", "\n".join(f"  - {g['name']}: {g['description']}" for g in groups)
     )
-    c = anthropic_client or model_client()
+    c = anthropic_client or anthropic.Anthropic()
     resp = c.messages.create(
         model=model,
         max_tokens=16000,
@@ -310,7 +231,6 @@ def ask_with_fallback(paper: Paper, model: str, anthropic_client=None) -> tuple[
     fall back to the abstract."""
     import anthropic
 
-    anthropic_client = anthropic_client or model_client()  # one token for both tries
     try:
         return ask_model(paper, model, anthropic_client)
     except anthropic.BadRequestError as e:
@@ -742,7 +662,7 @@ def main(argv=None) -> int:
         if pdf_only:
             raise
         # Still give the paper's details, which do not need the model
-        print(f"::error::Triage failed: {failure(e)}")
+        print(f"::error::Triage failed: {type(e).__name__}: {e}")
         try:
             details_only("the automated triage failed")
         except Exception as e2:
