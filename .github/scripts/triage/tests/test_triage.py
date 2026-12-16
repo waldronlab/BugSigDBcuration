@@ -1165,3 +1165,127 @@ def test_set_difficulty_label_adds_before_removing():
     triage.set_difficulty_label(api, "o/r", 5, "difficulty: hard")
     assert calls == [("POST", "/repos/o/r/issues/5/labels"),
                      ("DELETE", "/repos/o/r/issues/5/labels/difficulty%3A%20unknown")]
+
+
+FEDERATION = {
+    "ANTHROPIC_FEDERATION_RULE_ID": "fdrl_x",
+    "ANTHROPIC_ORGANIZATION_ID": "org-uuid",
+    "ANTHROPIC_SERVICE_ACCOUNT_ID": "svac_x",
+    "ANTHROPIC_WORKSPACE_ID": "wrkspc_x",
+}
+
+
+def _credential_env(monkeypatch, key=None, **federation):
+    for v in ("ANTHROPIC_API_KEY", *FEDERATION):
+        monkeypatch.delenv(v, raising=False)
+    if key:
+        monkeypatch.setenv("ANTHROPIC_API_KEY", key)
+    for k, v in federation.items():
+        monkeypatch.setenv(k, v)
+    made = []
+    monkeypatch.setattr(anthropic, "Anthropic", lambda **kw: made.append(kw) or kw)
+    monkeypatch.setattr(anthropic, "WorkloadIdentityCredentials", lambda **kw: ("wif", kw))
+    return made
+
+
+def test_model_client_uses_federation_when_configured(monkeypatch):
+    made = _credential_env(monkeypatch, **FEDERATION)
+    triage.model_client()
+    kind, kw = made[0]["credentials"]
+    assert kind == "wif" and kw["identity_token_provider"] is triage.github_identity_token
+    assert (kw["federation_rule_id"], kw["organization_id"], kw["service_account_id"],
+            kw["workspace_id"]) == ("fdrl_x", "org-uuid", "svac_x", "wrkspc_x")
+
+
+def test_model_client_uses_the_key_when_given(monkeypatch):
+    # A key wins: the workflow passes one only when federation is not configured
+    made = _credential_env(monkeypatch, key="sk-test", **FEDERATION)
+    triage.model_client()
+    assert made == [{}]  # the SDK's default, which reads ANTHROPIC_API_KEY
+    made = _credential_env(monkeypatch, key="sk-test")
+    triage.model_client()
+    assert made == [{}]
+
+
+def test_model_client_refuses_part_of_federation(monkeypatch):
+    _credential_env(monkeypatch, ANTHROPIC_FEDERATION_RULE_ID="fdrl_x")
+    with pytest.raises(RuntimeError, match="ANTHROPIC_WORKSPACE_ID"):
+        triage.model_client()
+
+
+def _oidc_env(monkeypatch):
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://gh.test/idtoken?api-version=2.0")
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "request-secret")
+
+
+def test_github_identity_token_asks_for_the_api_audience(monkeypatch):
+    _oidc_env(monkeypatch)
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"value": "jwt-1"})
+
+    assert triage.github_identity_token(httpx.MockTransport(handler)) == "jwt-1"
+    (r,) = seen
+    assert dict(r.url.params) == {"api-version": "2.0", "audience": "https://api.anthropic.com"}
+    assert r.headers["authorization"] == "Bearer request-secret"
+
+
+@pytest.mark.parametrize("response", [
+    httpx.Response(403, json={"message": "no"}),
+    httpx.Response(200, json={}),
+    httpx.Response(200, text="not json"),
+])
+def test_github_identity_token_failures_hold_no_token(monkeypatch, response):
+    _oidc_env(monkeypatch)
+    with pytest.raises(RuntimeError) as e:
+        triage.github_identity_token(httpx.MockTransport(lambda request: response))
+    assert "request-secret" not in str(e.value)
+
+
+def test_github_identity_token_needs_the_permission(monkeypatch):
+    monkeypatch.delenv("ACTIONS_ID_TOKEN_REQUEST_URL", raising=False)
+    monkeypatch.delenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", raising=False)
+    with pytest.raises(RuntimeError, match="id-token: write"):
+        triage.github_identity_token()
+
+
+def test_sdk_exchanges_a_fresh_github_token(monkeypatch):
+    """The real SDK credential, with GitHub and the token endpoint mocked."""
+    import httpx2
+
+    _oidc_env(monkeypatch)
+    jwts = iter(["jwt-1", "jwt-2"])
+    monkeypatch.setattr(triage, "github_identity_token", lambda: next(jwts))
+    sent = []
+
+    def endpoint(request):
+        sent.append(json.loads(request.content))
+        return httpx2.Response(200, json={"access_token": "at", "expires_in": 600, "token_type": "Bearer"})
+
+    creds = anthropic.WorkloadIdentityCredentials(
+        identity_token_provider=lambda: triage.github_identity_token(),
+        http_client=httpx2.Client(transport=httpx2.MockTransport(endpoint)),
+        federation_rule_id="fdrl_x", organization_id="org-uuid",
+        service_account_id="svac_x", workspace_id="wrkspc_x")
+    creds(); creds()
+    assert [b["assertion"] for b in sent] == ["jwt-1", "jwt-2"]
+    assert sent[0]["federation_rule_id"] == "fdrl_x" and sent[0]["workspace_id"] == "wrkspc_x"
+
+
+def _caused(cause):
+    try:
+        raise anthropic.APIConnectionError(request=httpx.Request("POST", "https://x")) from cause
+    except anthropic.APIConnectionError as e:
+        return e
+
+
+def test_failure_shows_why_federation_failed():
+    shown = triage.failure(_caused(triage.FederationError("GitHub gave no OIDC token (403)")))
+    assert shown.endswith("(FederationError: GitHub gave no OIDC token (403))")
+
+
+def test_failure_hides_other_causes_text():
+    shown = triage.failure(_caused(ValueError("Illegal header value b'Bearer at-secret'")))
+    assert "at-secret" not in shown and shown.endswith("(ValueError)")
